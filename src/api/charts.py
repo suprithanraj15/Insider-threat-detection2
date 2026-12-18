@@ -41,11 +41,15 @@ def alert_distribution():
         with get_connection() as conn:
             by_level = conn.execute(
                 """
-                SELECT risk_level, count(*) AS count
-                FROM security_alerts
-                GROUP BY risk_level
+                SELECT COALESCE(ass.risk_level, sa.risk_level) AS risk_level,
+                       count(*) AS count
+                FROM security_alerts AS sa
+                LEFT JOIN live_event_assessments AS ass ON ass.event_id = sa.event_id
+                GROUP BY COALESCE(ass.risk_level, sa.risk_level)
                 ORDER BY
-                    CASE risk_level WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END
+                    CASE COALESCE(ass.risk_level, sa.risk_level)
+                        WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3
+                    END
                 """
             ).fetchall()
 
@@ -123,12 +127,13 @@ def alert_timeline():
                 """
                 SELECT
                     detected_at,
-                    risk_score,
-                    risk_level,
-                    user_name,
-                    priority
-                FROM security_alerts
-                ORDER BY detected_at DESC
+                    COALESCE(ass.risk_score, sa.risk_score) AS risk_score,
+                    COALESCE(ass.risk_level, sa.risk_level) AS risk_level,
+                    sa.user_name,
+                    COALESCE(ass.priority, sa.priority) AS priority
+                FROM security_alerts AS sa
+                LEFT JOIN live_event_assessments AS ass ON ass.event_id = sa.event_id
+                ORDER BY sa.detected_at DESC
                 LIMIT 100
                 """
             ).fetchall()
@@ -199,13 +204,14 @@ def risk_score_distribution():
     """Return histogram buckets for risk score distribution."""
     try:
         with get_connection() as conn:
-            # Build buckets: 0-10, 10-20, ..., 90-100
+            # Five-point buckets align with live scoring's 30/60 thresholds.
             rows = conn.execute(
                 """
                 SELECT
-                    floor(risk_score / 10) * 10 AS bucket_start,
+                    floor(COALESCE(ass.risk_score, sa.risk_score) / 5) * 5 AS bucket_start,
                     count(*) AS count
-                FROM security_alerts
+                FROM security_alerts AS sa
+                LEFT JOIN live_event_assessments AS ass ON ass.event_id = sa.event_id
                 GROUP BY bucket_start
                 ORDER BY bucket_start
                 """
@@ -213,11 +219,11 @@ def risk_score_distribution():
 
         buckets = []
         bucket_map = {int(r["bucket_start"]): r["count"] for r in rows}
-        for i in range(0, 100, 10):
+        for i in range(0, 100, 5):
             buckets.append({
-                "label": f"{i}–{i+10}",
+                "label": f"{i}–{i+5}",
                 "start": i,
-                "end": i + 10,
+                "end": i + 5,
                 "count": bucket_map.get(i, 0),
             })
 
@@ -239,8 +245,14 @@ def summary_stats():
                     (SELECT count(*) FROM security_events) AS total_events,
                     (SELECT count(*) FROM security_alerts) AS total_alerts,
                     (SELECT count(*) FROM security_alerts WHERE status = 'OPEN') AS open_alerts,
-                    (SELECT count(*) FROM security_alerts WHERE risk_level = 'HIGH') AS high_risk,
-                    (SELECT count(*) FROM security_alerts WHERE risk_level = 'MEDIUM') AS medium_risk,
+                    (SELECT count(*)
+                     FROM security_alerts AS sa
+                     LEFT JOIN live_event_assessments AS ass ON ass.event_id = sa.event_id
+                     WHERE COALESCE(ass.risk_level, sa.risk_level) = 'HIGH') AS high_risk,
+                    (SELECT count(*)
+                     FROM security_alerts AS sa
+                     LEFT JOIN live_event_assessments AS ass ON ass.event_id = sa.event_id
+                     WHERE COALESCE(ass.risk_level, sa.risk_level) = 'MEDIUM') AS medium_risk,
                     (SELECT count(*) FROM live_event_processing WHERE signal_status = 'REVIEW_SIGNAL') AS review_signals,
                     (SELECT count(*) FROM live_event_processing WHERE signal_status = 'UNCLASSIFIED') AS unclassified,
                     (SELECT count(*) FROM live_event_processing) AS processed_events,
@@ -250,8 +262,12 @@ def summary_stats():
                     (SELECT count(*) FROM live_event_assessments WHERE risk_level = 'LOW') AS assessed_low,
                     (SELECT count(DISTINCT host_name) FROM security_events) AS unique_hosts,
                     (SELECT count(DISTINCT user_name) FROM security_alerts WHERE user_name IS NOT NULL) AS unique_users_alerted,
-                    (SELECT avg(risk_score) FROM security_alerts) AS avg_risk_score,
-                    (SELECT max(risk_score) FROM security_alerts) AS max_risk_score
+                    (SELECT avg(COALESCE(ass.risk_score, sa.risk_score))
+                     FROM security_alerts AS sa
+                     LEFT JOIN live_event_assessments AS ass ON ass.event_id = sa.event_id) AS avg_risk_score,
+                    (SELECT max(COALESCE(ass.risk_score, sa.risk_score))
+                     FROM security_alerts AS sa
+                     LEFT JOIN live_event_assessments AS ass ON ass.event_id = sa.event_id) AS max_risk_score
                 """
             ).fetchone()
 
@@ -540,8 +556,9 @@ def _rule_description(rule_key: str) -> str:
         "suspicious_service_path": "Service binary located in a user-writable or temporary directory.",
         "non_system_service_account": "Service configured under a non-standard user account.",
         "auto_start_persistence": "Service configured for automatic start — possible persistence mechanism.",
-        "unusual_login_time": "Login recorded outside configured working hours (08:00–22:00).",
+        "unusual_login_time": "Login recorded outside the configured 09:00–18:00 IST work window.",
         "failed_login_burst": "Multiple failed login attempts detected within a short time window.",
+        "failed_login_burst_repeat": "3 or more failed login attempts within 5 minutes.",
         "device_activity": "Removable device activity detected.",
     }
     return descriptions.get(rule_key, rule_key.replace("_", " ").title())

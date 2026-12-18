@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 
 from src.live_processor.event_processor import classify_event
 from src.live_processor.live_risk_engine import (
+    IST_TIMEZONE,
     correlate_events,
     score_event,
 )
@@ -121,10 +122,10 @@ def build_scenario_events(scenario_key, host_name, user_name):
 
         "unusual_hours_login": {
             "name": "Unusual Hours Login",
-            "expected_level": "LOW",
+            "expected_level": "MEDIUM",
             "events": [
                 {
-                    "timestamp": now.replace(
+                    "timestamp": now.astimezone(IST_TIMEZONE).replace(
                         hour=2,
                         minute=15,
                         second=0,
@@ -135,7 +136,7 @@ def build_scenario_events(scenario_key, host_name, user_name):
                     ),
                     "code": "4624",
                     "message": (
-                        "Synthetic successful login at 02:15."
+                        "Synthetic successful login at 02:15 IST."
                     ),
                 }
             ],
@@ -143,7 +144,7 @@ def build_scenario_events(scenario_key, host_name, user_name):
 
         "removable_device": {
             "name": "Removable Device Recognition",
-            "expected_level": "MEDIUM",
+            "expected_level": "LOW",
             "events": [
                 {
                     "timestamp": now,

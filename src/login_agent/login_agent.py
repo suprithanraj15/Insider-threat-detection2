@@ -1,5 +1,156 @@
 from pathlib import Path
+import numpy as np
 import pandas as pd
+
+CERT_LOGIN_MAX_SCORE = 11.0
+
+LOGIN_NUMERIC_COLUMNS = [
+    "logon_events",
+    "logon_pc_count",
+    "logon_logins",
+    "logon_logoffs",
+    "logon_events_clean_zscore",
+    "logon_events_prev7_mean",
+    "logon_events_change_7d",
+    "temporal_change_count",
+    "temporal_change_score",
+    "persistent_behavior_flag",
+    "after_hours_logons",
+    "weekend_logons",
+    "unique_logon_pcs",
+    "total_logon_events",
+    "after_hours_logon_ratio",
+]
+
+LOGIN_SIGNAL_COLUMNS = [
+    "login_zscore_signal",
+    "login_strong_zscore_signal",
+    "login_temporal_change_signal",
+    "login_strong_temporal_signal",
+    "login_after_hours_signal",
+    "login_multiple_pc_signal",
+    "login_high_volume_signal",
+    "login_after_hours_ratio_signal",
+    "login_behavior_change_signal",
+    "login_after_hours_anomaly_signal",
+]
+
+
+def _determine_login_status(row) -> str:
+    score = row["login_evidence_score"]
+    count = row["login_evidence_count"]
+
+    if score >= 7 or count >= 3:
+        return "STRONG_EVIDENCE"
+    if score >= 4 or count >= 2:
+        return "MODERATE_EVIDENCE"
+    if (
+        score > 0
+        or row["login_multiple_pc_signal"] == 1
+        or row["login_after_hours_signal"] == 1
+    ):
+        return "WEAK_EVIDENCE"
+    return "NO_LOGIN_EVIDENCE"
+
+
+def _build_login_explanation(row) -> str:
+    reasons = []
+    if row["login_zscore_signal"]:
+        reasons.append("unusual login volume")
+    if row["login_strong_zscore_signal"]:
+        reasons.append("strong login deviation")
+    if row["login_temporal_change_signal"]:
+        reasons.append("login behavior changed from previous 7-day baseline")
+    if row["login_strong_temporal_signal"]:
+        reasons.append("strong temporal login change")
+    if row["login_after_hours_signal"]:
+        reasons.append("after-hours login")
+    if row["login_multiple_pc_signal"]:
+        reasons.append("multiple login PCs")
+    if row["login_high_volume_signal"]:
+        reasons.append("high login activity")
+    if row["login_after_hours_ratio_signal"]:
+        reasons.append("high after-hours login ratio")
+    if row["login_behavior_change_signal"]:
+        reasons.append("login anomaly combined with temporal change")
+    if row["login_after_hours_anomaly_signal"]:
+        reasons.append("after-hours login combined with behavioral anomaly")
+    if not reasons:
+        return "No significant login evidence"
+    return "; ".join(reasons)
+
+
+def score_login_features(
+    frame: pd.DataFrame,
+    max_score: float | None = None,
+    fillna_zero: bool = True,
+) -> pd.DataFrame:
+    """Apply the existing Login Agent V2 rule scoring to prepared user-day features."""
+    df = frame.copy()
+
+    for column in LOGIN_NUMERIC_COLUMNS:
+        if column in df.columns:
+            series = pd.to_numeric(df[column], errors="coerce")
+            df[column] = series.fillna(0) if fillna_zero else series
+
+    zscore = pd.to_numeric(df["logon_events_clean_zscore"], errors="coerce") if "logon_events_clean_zscore" in df.columns else pd.Series(np.nan, index=df.index)
+    change_7d = pd.to_numeric(df["logon_events_change_7d"], errors="coerce") if "logon_events_change_7d" in df.columns else pd.Series(np.nan, index=df.index)
+    after_hours = pd.to_numeric(df["after_hours_logons"], errors="coerce").fillna(0) if "after_hours_logons" in df.columns else pd.Series(0, index=df.index)
+    unique_pcs = pd.to_numeric(df["unique_logon_pcs"], errors="coerce").fillna(0) if "unique_logon_pcs" in df.columns else pd.Series(0, index=df.index)
+    total_logons = pd.to_numeric(df["total_logon_events"], errors="coerce").fillna(0) if "total_logon_events" in df.columns else pd.Series(0, index=df.index)
+    after_hours_ratio = pd.to_numeric(df["after_hours_logon_ratio"], errors="coerce") if "after_hours_logon_ratio" in df.columns else pd.Series(np.nan, index=df.index)
+
+    df["login_zscore_signal"] = (zscore >= 2.5).fillna(False).astype(int)
+    df["login_strong_zscore_signal"] = (zscore >= 3.0).fillna(False).astype(int)
+    df["login_temporal_change_signal"] = (change_7d.abs() >= 1.0).fillna(False).astype(int)
+    df["login_strong_temporal_signal"] = (change_7d.abs() >= 2.0).fillna(False).astype(int)
+    df["login_after_hours_signal"] = (after_hours > 0).astype(int)
+    df["login_multiple_pc_signal"] = (unique_pcs >= 2).astype(int)
+    df["login_high_volume_signal"] = (total_logons >= 5).astype(int)
+    df["login_after_hours_ratio_signal"] = (after_hours_ratio >= 0.5).fillna(False).astype(int)
+
+    df["login_behavior_change_signal"] = (
+        (df["login_zscore_signal"] == 1)
+        & (df["login_temporal_change_signal"] == 1)
+    ).astype(int)
+
+    df["login_after_hours_anomaly_signal"] = (
+        (df["login_after_hours_signal"] == 1)
+        & (df["login_zscore_signal"] == 1)
+    ).astype(int)
+
+    df["login_evidence_score"] = (
+        df["login_zscore_signal"] * 2.0
+        + df["login_strong_zscore_signal"] * 1.0
+        + df["login_temporal_change_signal"] * 2.0
+        + df["login_strong_temporal_signal"] * 1.0
+        + df["login_after_hours_signal"] * 0.5
+        + df["login_multiple_pc_signal"] * 0.5
+        + df["login_high_volume_signal"] * 1.0
+        + df["login_after_hours_ratio_signal"] * 1.0
+        + df["login_behavior_change_signal"] * 2.0
+        + df["login_after_hours_anomaly_signal"] * 1.5
+    )
+
+    df["login_evidence_count"] = (
+        df["login_zscore_signal"]
+        + df["login_temporal_change_signal"]
+        + df["login_high_volume_signal"]
+        + df["login_after_hours_ratio_signal"]
+        + df["login_behavior_change_signal"]
+        + df["login_after_hours_anomaly_signal"]
+    )
+
+    df["login_agent_status"] = df.apply(_determine_login_status, axis=1)
+
+    norm_max = float(df["login_evidence_score"].max()) if max_score is None else float(max_score)
+    if norm_max > 0:
+        df["login_agent_score"] = (df["login_evidence_score"] / norm_max * 100).clip(0, 100)
+    else:
+        df["login_agent_score"] = 0.0
+
+    df["login_explanation"] = df.apply(_build_login_explanation, axis=1)
+    return df
 
 
 # ============================================================
@@ -230,371 +381,10 @@ def main():
             )
 
     # ========================================================
-    # 8. NUMERIC CONVERSION
+    # 8-23. SCORE LOGIN FEATURES (REUSABLE PIPELINE)
     # ========================================================
 
-    numeric_columns = [
-        "logon_events",
-        "logon_pc_count",
-        "logon_logins",
-        "logon_logoffs",
-        "logon_events_clean_zscore",
-        "logon_events_prev7_mean",
-        "logon_events_change_7d",
-        "temporal_change_count",
-        "temporal_change_score",
-        "persistent_behavior_flag",
-        "after_hours_logons",
-        "weekend_logons",
-        "unique_logon_pcs",
-        "total_logon_events",
-        "after_hours_logon_ratio"
-    ]
-
-    for column in numeric_columns:
-
-        if column in df.columns:
-
-            df[column] = pd.to_numeric(
-                df[column],
-                errors="coerce"
-            ).fillna(0)
-
-    # ========================================================
-    # 9. LOGIN SIGNAL 1
-    # ========================================================
-    #
-    # Individual behavioral anomaly.
-    #
-
-    df["login_zscore_signal"] = (
-        df["logon_events_clean_zscore"] >= 2.5
-    ).astype(int)
-
-    # ========================================================
-    # 10. LOGIN SIGNAL 2
-    # ========================================================
-    #
-    # Strong individual anomaly.
-    #
-
-    df["login_strong_zscore_signal"] = (
-        df["logon_events_clean_zscore"] >= 3.0
-    ).astype(int)
-
-    # ========================================================
-    # 11. LOGIN SIGNAL 3
-    # ========================================================
-    #
-    # Sudden change compared with previous 7-day baseline.
-    #
-    # ACTUAL COLUMN:
-    # logon_events_change_7d
-    #
-
-    df["login_temporal_change_signal"] = (
-        df["logon_events_change_7d"].abs() >= 1.0
-    ).astype(int)
-
-    # ========================================================
-    # 12. LOGIN SIGNAL 4
-    # ========================================================
-    #
-    # Strong temporal change.
-    #
-
-    df["login_strong_temporal_signal"] = (
-        df["logon_events_change_7d"].abs() >= 2.0
-    ).astype(int)
-
-    # ========================================================
-    # 13. LOGIN SIGNAL 5
-    # ========================================================
-    #
-    # After-hours login.
-    #
-    # Supporting evidence only.
-    #
-
-    df["login_after_hours_signal"] = (
-        df["after_hours_logons"] > 0
-    ).astype(int)
-
-    # ========================================================
-    # 14. LOGIN SIGNAL 6
-    # ========================================================
-    #
-    # Multiple PCs.
-    #
-    # Supporting evidence only.
-    #
-
-    df["login_multiple_pc_signal"] = (
-        df["unique_logon_pcs"] >= 2
-    ).astype(int)
-
-    # ========================================================
-    # 15. LOGIN SIGNAL 7
-    # ========================================================
-
-    df["login_high_volume_signal"] = (
-        df["total_logon_events"] >= 5
-    ).astype(int)
-
-    # ========================================================
-    # 16. LOGIN SIGNAL 8
-    # ========================================================
-
-    df["login_after_hours_ratio_signal"] = (
-        df["after_hours_logon_ratio"] >= 0.5
-    ).astype(int)
-
-    # ========================================================
-    # 17. STRONG COMBINATION:
-    # BEHAVIOR + TEMPORAL CHANGE
-    # ========================================================
-
-    df["login_behavior_change_signal"] = (
-        (
-            df["login_zscore_signal"] == 1
-        )
-        &
-        (
-            df["login_temporal_change_signal"] == 1
-        )
-    ).astype(int)
-
-    # ========================================================
-    # 18. AFTER-HOURS + ANOMALY
-    # ========================================================
-
-    df["login_after_hours_anomaly_signal"] = (
-        (
-            df["login_after_hours_signal"] == 1
-        )
-        &
-        (
-            df["login_zscore_signal"] == 1
-        )
-    ).astype(int)
-
-    # ========================================================
-    # 19. EVIDENCE SCORE
-    # ========================================================
-
-    df["login_evidence_score"] = (
-
-        df["login_zscore_signal"] * 2.0
-
-        +
-
-        df["login_strong_zscore_signal"] * 1.0
-
-        +
-
-        df["login_temporal_change_signal"] * 2.0
-
-        +
-
-        df["login_strong_temporal_signal"] * 1.0
-
-        +
-
-        df["login_after_hours_signal"] * 0.5
-
-        +
-
-        df["login_multiple_pc_signal"] * 0.5
-
-        +
-
-        df["login_high_volume_signal"] * 1.0
-
-        +
-
-        df["login_after_hours_ratio_signal"] * 1.0
-
-        +
-
-        df["login_behavior_change_signal"] * 2.0
-
-        +
-
-        df["login_after_hours_anomaly_signal"] * 1.5
-    )
-
-    # ========================================================
-    # 20. PRIMARY EVIDENCE COUNT
-    # ========================================================
-    #
-    # Only stronger login indicators.
-    #
-
-    df["login_evidence_count"] = (
-
-        df["login_zscore_signal"]
-
-        +
-
-        df["login_temporal_change_signal"]
-
-        +
-
-        df["login_high_volume_signal"]
-
-        +
-
-        df["login_after_hours_ratio_signal"]
-
-        +
-
-        df["login_behavior_change_signal"]
-
-        +
-
-        df["login_after_hours_anomaly_signal"]
-    )
-
-    # ========================================================
-    # 21. AGENT STATUS
-    # ========================================================
-
-    def determine_status(row):
-
-        score = row["login_evidence_score"]
-
-        count = row["login_evidence_count"]
-
-        if (
-            score >= 7
-            or count >= 3
-        ):
-
-            return "STRONG_EVIDENCE"
-
-        elif (
-            score >= 4
-            or count >= 2
-        ):
-
-            return "MODERATE_EVIDENCE"
-
-        elif (
-            score > 0
-            or row["login_multiple_pc_signal"] == 1
-            or row["login_after_hours_signal"] == 1
-        ):
-
-            return "WEAK_EVIDENCE"
-
-        else:
-
-            return "NO_LOGIN_EVIDENCE"
-
-    df["login_agent_status"] = df.apply(
-        determine_status,
-        axis=1
-    )
-
-    # ========================================================
-    # 22. NORMALIZED AGENT SCORE
-    # ========================================================
-
-    max_score = (
-        df["login_evidence_score"]
-        .max()
-    )
-
-    if max_score > 0:
-
-        df["login_agent_score"] = (
-            df["login_evidence_score"]
-            / max_score
-            * 100
-        )
-
-    else:
-
-        df["login_agent_score"] = 0.0
-
-    # ========================================================
-    # 23. EXPLANATION
-    # ========================================================
-
-    def build_explanation(row):
-
-        reasons = []
-
-        if row["login_zscore_signal"]:
-
-            reasons.append(
-                "unusual login volume"
-            )
-
-        if row["login_strong_zscore_signal"]:
-
-            reasons.append(
-                "strong login deviation"
-            )
-
-        if row["login_temporal_change_signal"]:
-
-            reasons.append(
-                "login behavior changed from previous 7-day baseline"
-            )
-
-        if row["login_strong_temporal_signal"]:
-
-            reasons.append(
-                "strong temporal login change"
-            )
-
-        if row["login_after_hours_signal"]:
-
-            reasons.append(
-                "after-hours login"
-            )
-
-        if row["login_multiple_pc_signal"]:
-
-            reasons.append(
-                "multiple login PCs"
-            )
-
-        if row["login_high_volume_signal"]:
-
-            reasons.append(
-                "high login activity"
-            )
-
-        if row["login_after_hours_ratio_signal"]:
-
-            reasons.append(
-                "high after-hours login ratio"
-            )
-
-        if row["login_behavior_change_signal"]:
-
-            reasons.append(
-                "login anomaly combined with temporal change"
-            )
-
-        if row["login_after_hours_anomaly_signal"]:
-
-            reasons.append(
-                "after-hours login combined with behavioral anomaly"
-            )
-
-        if not reasons:
-
-            return "No significant login evidence"
-
-        return "; ".join(reasons)
-
-    df["login_explanation"] = df.apply(
-        build_explanation,
-        axis=1
-    )
+    df = score_login_features(df, max_score=None, fillna_zero=True)
 
     # ========================================================
     # 24. OUTPUT COLUMNS

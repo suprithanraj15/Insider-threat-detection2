@@ -5,6 +5,10 @@ import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+try:
+    from src.live_processor.event_evidence import extract_network_evidence
+except ImportError:
+    from event_evidence import extract_network_evidence
 
 
 # --------------------------------------------------
@@ -31,7 +35,7 @@ BATCH_SIZE = 100
 # --------------------------------------------------
 
 def classify_event(event):
-    """Classify configured Windows System events as review signals."""
+    """Classify supported Windows events and mark raw network telemetry."""
 
     code = str(event.get("event_code") or "").strip()
     source = str(event.get("event_source") or "").strip()
@@ -56,15 +60,32 @@ def classify_event(event):
         category = "LOGON_FAILURE"
         reason = "A failed Windows logon attempt was recorded."
 
-    elif code in ("2003", "2010", "2100") and "DriverFrameworks" in source:
-        # USB / removable device events from Windows Kernel-PnP
+    elif code in ("5156", "5157") and source == "Microsoft-Windows-Security-Auditing":
+        category = "NETWORK_CONNECTION" if code == "5156" else "NETWORK_BLOCKED"
+        reason = (
+            "Windows Filtering Platform network telemetry captured; "
+            "live network risk scoring is not configured."
+        )
+
+    elif code in ("2003", "2010", "2100", "2101", "2105", "2106") and "DriverFrameworks" in source:
+        # USB / removable device events from Windows DriverFrameworks
         category = "DEVICE_ACTIVITY"
-        reason = "Removable device activity detected via Windows DriverFrameworks."
+        reason = f"Removable device activity detected via Windows DriverFrameworks (Event {code})."
+
+    elif code == "1010" and "Kernel-PnP" in source:
+        # USB / removable storage surprise removal from Kernel-PnP
+        category = "DEVICE_ACTIVITY"
+        reason = "Device surprise removal or disconnection recorded via Windows Kernel-PnP (Event 1010)."
 
     elif code == "6416" and source == "Microsoft-Windows-Security-Auditing":
         # External device recognized (requires Object Access auditing)
         category = "DEVICE_ACTIVITY"
         reason = "External device recognized event detected (Event 6416)."
+
+    elif code in ("4663", "4656") and source == "Microsoft-Windows-Security-Auditing":
+        # Windows Security Object Access auditing (File/Object access)
+        category = "FILE_ACTIVITY"
+        reason = f"File or object access auditing event recorded (Event {code})."
 
     else:
         category = "UNCLASSIFIED"
@@ -77,11 +98,17 @@ def classify_event(event):
             "SERVICE_START_TYPE_CHANGED",
             "LOGON_FAILURE",
             "DEVICE_ACTIVITY",
+            "FILE_ACTIVITY",
             "LOGON_SUCCESS",  # will be further filtered by risk engine based on time
         )
         else "UNCLASSIFIED"
     )
 
+    evidence_payload = (
+        extract_network_evidence(event)
+        if category in ("NETWORK_CONNECTION", "NETWORK_BLOCKED")
+        else {}
+    )
     event_ts = event.get("event_timestamp")
     ts_str = (
         event_ts.isoformat()
@@ -98,6 +125,7 @@ def classify_event(event):
         "user_name": event.get("user_name"),
         "event_timestamp": ts_str,
         "message": message,
+        "network_evidence": evidence_payload,
         "signal_status": signal_status,
     }
 
@@ -145,7 +173,7 @@ def process_batch(conn):
         LEFT JOIN live_event_processing AS p
             ON p.event_id = e.event_id
         WHERE p.event_id IS NULL
-        ORDER BY e.event_id
+        ORDER BY e.event_timestamp DESC, e.event_id DESC
         LIMIT %s
         FOR UPDATE OF e SKIP LOCKED
     """, (BATCH_SIZE,)).fetchall()
