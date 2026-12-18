@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { useAuth } from "./AuthContext";
+import AdminEmployeeManager from "./AdminEmployeeManager";
+import AdminIncidentManager from "./AdminIncidentManager";
+import AdminUserIntelligence from "./AdminUserIntelligence";
 import "./App.css";
 
 const API = {
   health: "/health",
+  systemHealth: "/api/system/health",
+  systemChannels: "/api/system/channels",
   summary: "/api/summary",
   alerts: "/api/alerts/db",
   assess: "/api/live/assess",
@@ -10,12 +16,15 @@ const API = {
   agentAnalytics: "/api/analytics/agents",
   userIntelligence: "/api/users/intelligence",
   liveEvents: "/api/live/events",
+  fileActivity: "/api/live/events?event_category=FILE_ACTIVITY&limit=100",
   chartStats: "/api/charts/summary-stats",
   chartDistribution: "/api/charts/alert-distribution",
   chartTimeline: "/api/charts/alert-timeline",
   chartEventTimeline: "/api/charts/event-timeline",
   chartCategories: "/api/charts/event-categories",
   chartRiskHist: "/api/charts/risk-score-distribution",
+  liveAssessments: "/api/charts/live-assessments?limit=12",
+  adminStats: "/api/admin/stats",
 };
 
 /* ============================================================
@@ -39,7 +48,7 @@ function DonutChart({ segments, size = 120, strokeWidth = 18, label, sublabel })
 
   return (
     <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-      <circle cx={cx} cy={cy} r={r} fill="none" stroke="#1e2235" strokeWidth={strokeWidth} />
+      <circle cx={cx} cy={cy} r={r} fill="none" stroke="#E5E7EB" strokeWidth={strokeWidth} />
       {arcs.map((arc, i) => (
         <circle
           key={i}
@@ -58,10 +67,10 @@ function DonutChart({ segments, size = 120, strokeWidth = 18, label, sublabel })
       ))}
       {label != null && (
         <>
-          <text x={cx} y={cy - 6} textAnchor="middle" fill="#fff" fontSize="15" fontWeight="700">
+          <text x={cx} y={cy - 6} textAnchor="middle" fill="#111827" fontSize="15" fontWeight="700">
             {label}
           </text>
-          <text x={cx} y={cy + 12} textAnchor="middle" fill="#858da8" fontSize="9">
+          <text x={cx} y={cy + 12} textAnchor="middle" fill="#4B5563" fontSize="9">
             {sublabel}
           </text>
         </>
@@ -70,7 +79,7 @@ function DonutChart({ segments, size = 120, strokeWidth = 18, label, sublabel })
   );
 }
 
-function Sparkline({ data = [], width = 200, height = 48, color = "#a58aff", fill = true }) {
+function Sparkline({ data = [], width = 200, height = 48, color = "#5B3FD6", fill = true }) {
   if (data.length < 2) return <svg width={width} height={height} />;
   const max = Math.max(...data, 1);
   const min = Math.min(...data);
@@ -167,16 +176,16 @@ function RiskScoreTimeline({ alerts = [], height = 90 }) {
       >
         {/* threshold lines */}
         <line x1="0" y1={height - (60 / max) * (height - 10) - 5} x2="100" y2={height - (60 / max) * (height - 10) - 5} stroke="#ff6f8f" strokeWidth="0.3" strokeDasharray="2,2" />
-        <line x1="0" y1={height - (25 / max) * (height - 10) - 5} x2="100" y2={height - (25 / max) * (height - 10) - 5} stroke="#ffb45e" strokeWidth="0.3" strokeDasharray="2,2" />
-        <path d={fillPts} fill="#a58aff" fillOpacity={0.1} />
-        <polyline points={polyline} fill="none" stroke="#a58aff" strokeWidth="0.8" strokeLinejoin="round" />
+        <line x1="0" y1={height - (30 / max) * (height - 10) - 5} x2="100" y2={height - (30 / max) * (height - 10) - 5} stroke="#ffb45e" strokeWidth="0.3" strokeDasharray="2,2" />
+        <path d={fillPts} fill="#5B3FD6" fillOpacity={0.1} />
+        <polyline points={polyline} fill="none" stroke="#5B3FD6" strokeWidth="0.8" strokeLinejoin="round" />
         {pts.map((p, i) => (
           <circle key={i} cx={p.x} cy={p.y} r="1.2" fill={colorFor(p.risk_level)} />
         ))}
       </svg>
       <div className="timeline-thresholds">
-        <span style={{ color: "#ff6f8f" }}>HIGH ≥60</span>
-        <span style={{ color: "#ffb45e" }}>MEDIUM ≥25</span>
+        <span style={{ color: "#991B1B" }}>HIGH &gt;60</span>
+        <span style={{ color: "#92400E" }}>MEDIUM 30–60</span>
       </div>
     </div>
   );
@@ -216,16 +225,22 @@ function LiveDot({ active = true }) {
    MAIN APP
    ============================================================ */
 function App() {
+  const { logout, user, authFetch } = useAuth();
   const [health, setHealth] = useState(null);
   const [summary, setSummary] = useState(null);
   const [alerts, setAlerts] = useState([]);
   const [chartStats, setChartStats] = useState(null);
+  const [adminStats, setAdminStats] = useState(null);
   const [errors, setErrors] = useState([]);
   const [loading, setLoading] = useState(true);
   const [assessing, setAssessing] = useState(false);
   const [assessMessage, setAssessMessage] = useState("");
+  const [assessMessageType, setAssessMessageType] = useState("info");
   const [page, setPage] = useState("Overview");
+  const [pendingResolveAlertId, setPendingResolveAlertId] = useState(null);
   const [lastRefresh, setLastRefresh] = useState(null);
+  const [activityRefreshKey, setActivityRefreshKey] = useState(0);
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState(null);
   const autoRefreshRef = useRef(null);
 
   const refresh = useCallback(async () => {
@@ -237,13 +252,20 @@ function App() {
       ["summary", API.summary],
       ["alerts", `${API.alerts}?limit=100`],
       ["chartStats", API.chartStats],
+      ["adminStats", API.adminStats],
     ];
 
     const results = await Promise.all(
       requests.map(async ([name, url]) => {
         try {
-          const response = await fetch(url);
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const requiresAuth = name === "alerts" || name === "adminStats";
+          const response = requiresAuth ? await authFetch(url) : await fetch(url);
+          if (!response.ok) {
+            if (response.status === 401) throw new Error("Authentication required or session expired. Please log in again.");
+            if (response.status === 403) throw new Error("You do not have permission to access this information.");
+            if (response.status >= 500) throw new Error(`Backend error (HTTP ${response.status}).`);
+            throw new Error(`HTTP ${response.status}`);
+          }
           return [name, await response.json(), null];
         } catch (error) {
           return [name, null, `${name}: ${error.message}`];
@@ -257,26 +279,35 @@ function App() {
       if (name === "summary") setSummary(data);
       if (name === "alerts") setAlerts(data.alerts ?? []);
       if (name === "chartStats") setChartStats(data);
+      if (name === "adminStats") setAdminStats(data);
     }
 
     setErrors(problems);
     setLoading(false);
     setLastRefresh(new Date());
-  }, []);
+    setActivityRefreshKey((key) => key + 1);
+  }, [authFetch]);
 
   const triggerLiveAssessment = async () => {
     setAssessing(true);
     setAssessMessage("");
     try {
-      const resp = await fetch("/api/live/collect", { method: "POST" });
+    const resp = await authFetch("/api/live/collect", { method: "POST" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       const s = data.assessment_summary ?? {};
+      const collector = data.collector ?? {};
+      const hasStageFailure = ["partial", "failed"].includes(collector.status)
+        || data.processor_status !== "completed"
+        || data.assessment_status !== "completed"
+        || data.database_status !== "completed";
+      setAssessMessageType(hasStageFailure ? "warning" : "info");
       setAssessMessage(
-        `Live collect & assess complete: ${data.total_security_events} total events, ${s.alerts_persisted ?? 0} new alert(s) (${data.total_security_alerts} total in DB).`
+        `Collector ${collector.status ?? "unknown"}: ${collector.message ?? "No collector status returned"} (${data.new_events_collected ?? 0} new events). Processor ${data.processor_status ?? "unknown"} (${data.new_events_processed ?? 0} classified; ${data.pending_event_count ?? "unknown"} pending). Assessment ${data.assessment_status ?? "unknown"} (${s.alerts_persisted ?? 0} new alerts). File events in DB: ${data.file_event_count ?? "unknown"}.`
       );
       await refresh();
     } catch (err) {
+      setAssessMessageType("warning");
       setAssessMessage(`Assessment error: ${err.message}`);
     } finally {
       setAssessing(false);
@@ -295,13 +326,16 @@ function App() {
   const dbAlertCount = alerts.length;
 
   const navItems = [
-    ["Overview", "📊"],
+    ["Overview", "▦"],
+    ["All Monitored Users", "◎"],
     ["Threat Alerts", "🛡️"],
-    ["User Intelligence", "👤"],
     ["Incident Management", "⚖️"],
-    ["Simulation Dashboard", "🧪"],
+    ["User Intelligence", "◉"],
     ["Model Analytics", "🔬"],
+    ["Simulation Dashboard", "◇"],
     ["System Status", "⚙️"],
+    ["Employee Management", "👥"],
+    ["Incident Review", "📋"],
   ];
 
   return (
@@ -310,7 +344,19 @@ function App() {
         <div className="brand">
           <span className="brand-mark">S</span>
           <div>
-            <strong>Sentinel<span>IQ</span></strong>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <strong>Sentinel<span>IQ</span></strong>
+              <span style={{
+                background: "#EDE9FE",
+                color: "#4527A0",
+                border: "1px solid #DDD6FE",
+                padding: "2px 7px",
+                borderRadius: "10px",
+                fontSize: "10px",
+                fontWeight: "700",
+                letterSpacing: "0.5px"
+              }}>ADMIN</span>
+            </div>
             <small>INSIDER THREAT ANALYTICS</small>
           </div>
         </div>
@@ -335,26 +381,50 @@ function App() {
           </div>
           <div className="sidebar-stat-row">
             <span>Open Alerts</span>
-            <strong style={{ color: "#ff8da5" }}>{chartStats?.open_alerts ?? "—"}</strong>
+            <strong style={{ color: "#991B1B" }}>{chartStats?.open_alerts ?? "—"}</strong>
           </div>
           <div className="sidebar-stat-row">
             <span>Review Signals</span>
-            <strong style={{ color: "#ffbd78" }}>{chartStats?.review_signals ?? "—"}</strong>
+            <strong style={{ color: "#92400E" }}>{chartStats?.review_signals ?? "—"}</strong>
           </div>
         </div>
 
         <div className="sidebar-bottom">
           <LiveDot active={health?.status === "healthy"} />
-          <div>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <strong>API connection</strong>
             <small>
               {health?.status === "healthy" ? "Connected (Port 5434 DB)" : "Connecting..."}
             </small>
             {lastRefresh && (
-              <small style={{ color: "#556" }}>
+              <small style={{ color: "#4B5563" }}>
                 Updated {lastRefresh.toLocaleTimeString()}
               </small>
             )}
+            {user && (
+              <small style={{ color: "#4527A0", marginTop: "6px", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                👤 {user.full_name || user.username}
+              </small>
+            )}
+            <button
+              id="sidebar-logout-btn"
+              onClick={() => { logout(); window.location.href = '/login'; }}
+              style={{
+                marginTop: "10px",
+                width: "100%",
+                background: "#FEF2F2",
+                border: "1px solid #FECACA",
+                color: "#991B1B",
+                borderRadius: "6px",
+                padding: "6px 10px",
+                fontSize: "11px",
+                cursor: "pointer",
+                fontWeight: "600",
+                textAlign: "center"
+              }}
+            >
+              Sign Out
+            </button>
           </div>
         </div>
       </aside>
@@ -370,7 +440,7 @@ function App() {
             {loading && <span className="loading-pulse">Refreshing…</span>}
             <button
               className="refresh-button"
-              style={{ background: "#2a224a", borderColor: "#554388" }}
+              style={{ background: "#5B3FD6", borderColor: "#5B3FD6" }}
               onClick={triggerLiveAssessment}
               disabled={assessing}
             >
@@ -379,18 +449,35 @@ function App() {
             <button className="refresh-button" onClick={refresh} disabled={loading}>
               ↻ Refresh
             </button>
+            {user && (
+              <span style={{ color: "#4527A0", fontSize: "12px", display: "flex", alignItems: "center", gap: "4px" }}>
+                <span>👤</span>
+                <strong>{user.full_name || user.username}</strong>
+              </span>
+            )}
+            <button
+              id="topbar-logout-btn"
+              className="refresh-button"
+              style={{ background: "#FEF2F2", borderColor: "#FECACA", color: "#991B1B" }}
+              onClick={() => { logout(); window.location.href = '/login'; }}
+              title="Sign out of admin session"
+            >
+              Logout
+            </button>
           </div>
         </header>
 
         {assessMessage && (
-          <div className="notice info">{assessMessage}</div>
+          <div className={`notice ${assessMessageType}`}>{assessMessage}</div>
         )}
 
         {errors.length > 0 && (
           <div className="notice warning">
             <strong>Some API endpoints unavailable.</strong>
             <p>{errors.join(" | ")}</p>
-            <small>Ensure the FastAPI service and PostgreSQL are running.</small>
+            <small>
+              Authentication issues require signing in again; backend or database failures are reported separately.
+            </small>
           </div>
         )}
 
@@ -403,6 +490,7 @@ function App() {
             dbAlertCount={dbAlertCount}
             alerts={alerts}
             chartStats={chartStats}
+            adminStats={adminStats}
             onAssess={triggerLiveAssessment}
             assessing={assessing}
           />
@@ -412,10 +500,35 @@ function App() {
           <ThreatAlertsTab alerts={alerts} onRefresh={refresh} />
         )}
 
-        {page === "User Intelligence" && <UserIntelligenceTab />}
+        {page === "All Monitored Users" && (
+          <AdminEmployeeManager
+            onOpenEmployee={(employee) => {
+              setSelectedEmployeeId(employee.user_id);
+              setPage("User Intelligence");
+            }}
+          />
+        )}
+
+        {page === "User Intelligence" && (
+          <AdminUserIntelligence
+            initialEmployeeId={selectedEmployeeId}
+            onOpenIncident={(alertId) => {
+              setPendingResolveAlertId(alertId);
+              setPage("Incident Review");
+            }}
+          />
+        )}
 
         {page === "Incident Management" && (
-          <IncidentManagementTab alerts={alerts} onRefresh={refresh} />
+          <IncidentManagementTab
+            alerts={alerts}
+            onRefresh={refresh}
+            fileActivityRefreshKey={activityRefreshKey}
+            onResolve={(alertId) => {
+              setPendingResolveAlertId(alertId);
+              setPage("Incident Review");
+            }}
+          />
         )}
 
         {page === "Simulation Dashboard" && <SimulationDashboardTab />}
@@ -424,6 +537,22 @@ function App() {
 
         {page === "System Status" && (
           <SystemStatusTab health={health} onAssess={triggerLiveAssessment} assessing={assessing} />
+        )}
+
+        {page === "Employee Management" && (
+          <AdminEmployeeManager
+            onOpenEmployee={(employee) => {
+              setSelectedEmployeeId(employee.user_id);
+              setPage("User Intelligence");
+            }}
+          />
+        )}
+
+        {page === "Incident Review" && (
+          <AdminIncidentManager
+            initialAlertId={pendingResolveAlertId}
+            onInitialIncidentHandled={() => setPendingResolveAlertId(null)}
+          />
         )}
 
         <footer>
@@ -438,25 +567,28 @@ function App() {
 /* ============================================================
    TAB: OVERVIEW (with charts)
    ============================================================ */
-function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCount, alerts, chartStats, onAssess, assessing }) {
+function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCount, alerts, chartStats, adminStats, onAssess, assessing }) {
   const [dist, setDist] = useState(null);
   const [alertTimeline, setAlertTimeline] = useState(null);
   const [cats, setCats] = useState(null);
   const [hist, setHist] = useState(null);
+  const [systemHealth, setSystemHealth] = useState(null);
 
   useEffect(() => {
     const load = async () => {
       try {
-        const [d, t, c, h] = await Promise.all([
+        const [d, t, c, h, s] = await Promise.all([
           fetch(API.chartDistribution).then(r => r.ok ? r.json() : null),
           fetch(API.chartTimeline).then(r => r.ok ? r.json() : null),
           fetch(API.chartCategories).then(r => r.ok ? r.json() : null),
           fetch(API.chartRiskHist).then(r => r.ok ? r.json() : null),
+          fetch(API.systemHealth).then(r => r.ok ? r.json() : null),
         ]);
         setDist(d);
         setAlertTimeline(t);
         setCats(c);
         setHist(h);
+        setSystemHealth(s);
       } catch (_) {}
     };
     load();
@@ -484,7 +616,7 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
     label: b.label,
     shortLabel: b.start.toString(),
     value: b.count,
-    color: b.start >= 60 ? "#ff6f8f" : b.start >= 25 ? "#ffb45e" : "#55d6ad",
+    color: b.start >= 65 ? "#ff6f8f" : b.start >= 30 ? "#ffb45e" : "#55d6ad",
   }));
 
   const catBars = (cats?.categories ?? []).map((c) => ({
@@ -502,22 +634,31 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
       {/* Status Banner */}
       <section className="status-banner">
         <div>
-          <span className="live-indicator" />
-          <strong>System Status: Operational</strong>
+          <span className="live-indicator" style={{ background: health?.status === "healthy" ? "#55d6ad" : health?.status === "degraded" ? "#ffb45e" : "#a58aff" }} />
+          <strong>System Status: {health?.status ? health.status.charAt(0).toUpperCase() + health.status.slice(1) : "Connecting…"}</strong>
           <p>
             Historical multi-agent fusion active across{" "}
             {historicalTotal?.toLocaleString() ?? "342,706"} user-days.
-            Live Windows System telemetry stream connected with{" "}
-            {dbAlertCount} persisted review alert(s).
+            Live Windows telemetry pipeline: {health?.live_events_count ?? 0} events ingested,{" "}
+            {dbAlertCount} persisted alert(s) in database.
           </p>
         </div>
-        <span className="status-tag">
-          {health?.status ? health.status.toUpperCase() : "CONNECTED"}
+        <span className="status-tag" style={{
+          background: health?.status === "healthy" ? "#DCFCE7" : health?.status === "degraded" ? "#FEF3C7" : "#EDE9FE",
+          color: health?.status === "healthy" ? "#166534" : health?.status === "degraded" ? "#92400E" : "#4527A0",
+        }}>
+          {health?.status ? health.status.toUpperCase() : "PENDING"}
         </span>
       </section>
 
       {/* KPI Cards */}
       <section className="metrics-grid">
+        <Metric
+          label="Monitored Users"
+          value={adminStats?.monitored_users ?? "—"}
+          note="Active employee accounts"
+          color="blue"
+        />
         <Metric
           label="Live Events Ingested"
           value={(chartStats?.total_events ?? health?.live_events_count ?? "—").toLocaleString?.() ?? (chartStats?.total_events ?? "—")}
@@ -526,9 +667,15 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
         />
         <Metric
           label="Open Alerts"
-          value={chartStats?.open_alerts ?? "—"}
-          note="Awaiting SOC review"
+          value={adminStats?.open_alerts ?? chartStats?.open_alerts ?? "—"}
+          note="Security detections awaiting review"
           color="red"
+        />
+        <Metric
+          label="Open Incidents"
+          value={adminStats?.open_incidents ?? "—"}
+          note="Tracked investigation records"
+          color="orange"
         />
         <Metric
           label="Review Signals"
@@ -543,6 +690,63 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
         />
       </section>
 
+      {/* Component Health Status */}
+      {systemHealth && (
+        <section className="panel" style={{ marginBottom: "16px" }}>
+          <div className="panel-heading">
+            <div>
+              <h2>Component Health</h2>
+              <p>Per-component operational status from live system checks.</p>
+            </div>
+            <span className="pill">LIVE SYSTEM</span>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "12px" }}>
+            {Object.entries(systemHealth.components || {}).map(([key, c]) => {
+              const statusColor =
+                c.status === "Operational" ? "#166534" :
+                c.status === "Degraded" ? "#92400E" :
+                c.status === "Offline" ? "#991B1B" :
+                c.status === "Not configured" ? "#4B5563" : "#4527A0";
+              return (
+                <div
+                  key={key}
+                  style={{
+                    flex: "1 1 200px",
+                    background: "#FFFFFF",
+                    borderRadius: "8px",
+                    padding: "12px",
+                    border: "1px solid #D1D5DB",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "4px" }}>
+                    <strong style={{ fontSize: "13px" }}>{c.name}</strong>
+                    <span
+                      style={{
+                        background: statusColor + "20",
+                        color: statusColor,
+                        padding: "2px 8px",
+                        borderRadius: "10px",
+                        fontSize: "10px",
+                        fontWeight: "700",
+                      }}
+                    >
+                      {c.status}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: "12px", color: "#374151", marginBottom: "4px" }}>{c.metric}</div>
+                  <div style={{ fontSize: "11px", color: "#4B5563" }}>{c.description}</div>
+                  {c.last_check && (
+                    <div style={{ fontSize: "10px", color: "#4B5563", marginTop: "4px" }}>
+                      Last checked: {new Date(c.last_check).toLocaleTimeString()}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Charts Row 1: Donut + Risk Score Timeline */}
       <section className="content-grid chart-row">
         {/* Alert Distribution Donut */}
@@ -556,7 +760,7 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
           </div>
           <div className="donut-layout">
             <DonutChart
-              segments={donutSegments.length ? donutSegments : [{ value: 1, color: "#1e2235" }]}
+              segments={donutSegments.length ? donutSegments : [{ value: 1, color: "#E5E7EB" }]}
               size={130}
               strokeWidth={22}
               label={dist?.total ?? dbAlertCount}
@@ -597,10 +801,10 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
                 <span className={`badge ${a.risk_level?.toLowerCase()}`} style={{ fontSize: "9px", padding: "3px 6px" }}>
                   {a.risk_level}
                 </span>
-                <span style={{ fontSize: "10px", color: "#858da8" }}>
+                <span style={{ fontSize: "10px", color: "#4B5563" }}>
                   Score: <strong>{a.risk_score}</strong>
                 </span>
-                <span style={{ fontSize: "9px", color: "#556" }}>
+                <span style={{ fontSize: "9px", color: "#4B5563" }}>
                   {a.detected_at ? new Date(a.detected_at).toLocaleDateString() : ""}
                 </span>
               </div>
@@ -623,14 +827,14 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
             <BarChart bars={histBars} height={80} />
             <div className="chart-x-labels">
               <span>0</span>
-              <span>25</span>
+              <span>30</span>
               <span>60</span>
               <span>100</span>
             </div>
             <div className="chart-legend-row">
-              <span><span className="risk-dot low" />&nbsp;LOW &lt;25</span>
-              <span><span className="risk-dot medium" />&nbsp;MEDIUM 25–60</span>
-              <span><span className="risk-dot high" />&nbsp;HIGH ≥60</span>
+              <span><span className="risk-dot low" />&nbsp;LOW ≤25</span>
+              <span><span className="risk-dot medium" />&nbsp;MEDIUM 30–60</span>
+              <span><span className="risk-dot high" />&nbsp;HIGH &gt;60</span>
             </div>
           </div>
         </article>
@@ -651,7 +855,7 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
                 <span style={{ fontFamily: "monospace", fontSize: "11px" }}>Code {c.code}</span>
                 <div style={{ flex: 1, margin: "0 12px" }}>
                   <div style={{
-                    height: "4px", borderRadius: "4px", background: "#1e2235",
+                    height: "4px", borderRadius: "4px", background: "#E5E7EB",
                     overflow: "hidden",
                   }}>
                     <div style={{
@@ -720,17 +924,27 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
           </div>
           <div className="system-row">
             <span>FastAPI Server</span>
-            <strong style={{ color: "#55d6ad" }}>{health?.status ?? "Healthy"}</strong>
+            <strong style={{ color: health ? "#166534" : "#991B1B" }}>
+              {health ? "Operational" : "Unavailable"}
+            </strong>
           </div>
           <div className="system-row">
             <span>PostgreSQL (Port 5434)</span>
-            <strong style={{ color: health?.database === "connected" ? "#55d6ad" : "#ff6f8f" }}>
+            <strong style={{ color: health?.database === "connected" ? "#166534" : "#991B1B" }}>
               {health?.database === "connected" ? "Connected" : "Disconnected"}
             </strong>
           </div>
           <div className="system-row">
-            <span>Windows Event Checkpoint</span>
-            <strong>{health?.collector_checkpoint_exists ? "Active" : "Inactive"}</strong>
+            <span>Windows Event Collector</span>
+            <strong style={{
+              color: health?.collector_status === "operational"
+                ? "#166534"
+                : health?.collector_status === "degraded" ? "#92400E" : "#991B1B",
+            }}>
+              {health?.collector_status
+                ? health.collector_status.charAt(0).toUpperCase() + health.collector_status.slice(1)
+                : "Unknown"}
+            </strong>
           </div>
           <div className="system-row">
             <span>Live Events Ingested</span>
@@ -746,7 +960,16 @@ function OverviewTab({ health, summary, riskCounts, historicalTotal, dbAlertCoun
           </div>
           <div className="system-row">
             <span>Live Risk Scoring & Persistence</span>
-            <strong style={{ color: "#55d6ad" }}>Operational</strong>
+            <strong style={{
+              color: health?.live_scoring_status === "operational"
+                ? "#166534"
+                : health?.live_scoring_status === "degraded" ? "#991B1B" : "#92400E",
+            }}>
+              {health?.live_scoring_status
+                ? health.live_scoring_status.replaceAll("_", " ")
+                  .replace(/\b\w/g, letter => letter.toUpperCase())
+                : "Unknown"}
+            </strong>
           </div>
         </article>
       </section>
@@ -805,7 +1028,7 @@ function AlertEvidenceDetails({ alert }) {
         <div className="incident-evidence-grid">
           <div className="incident-evidence-field"><span>Detection source</span><strong>{evidence.detection_source || evidence.scoring_mode || "Not supplied"}</strong></div>
           <div className="incident-evidence-field"><span>Detection engine</span><strong>{getActualDetectionEngine(evidence)}</strong></div>
-          <div className="incident-evidence-field"><span>Event category</span><strong>{label(evidence.event_category)}</strong></div>
+          <div className="incident-evidence-field"><span>Event category</span><strong>{label(evidence.event_category || alert?.event_category)}</strong></div>
           <div className="incident-evidence-field"><span>Windows event code</span><strong>{evidence.source_event_code || alert?.event_code || "—"}</strong></div>
           <div className="incident-evidence-field"><span>Signal status</span><strong>{label(evidence.signal_status)}</strong></div>
           <div className="incident-evidence-field"><span>Agent / event domain</span><strong>{mapping.label}</strong></div>
@@ -881,31 +1104,53 @@ function AlertTable({ alerts = [], onStatusUpdate }) {
   }
 
   return (
-    <div className="table-wrap">
-      <table>
+    <div className="table-wrap alert-table-wrap">
+      <table className="alert-table">
+        <colgroup>
+          <col className="alert-col-id" />
+          <col className="alert-col-time" />
+          <col className="alert-col-user" />
+          <col className="alert-col-event" />
+          <col className="alert-col-score" />
+          <col className="alert-col-level" />
+          <col className="alert-col-priority" />
+          <col className="alert-col-status" />
+          <col className="alert-col-description" />
+          <col className="alert-col-evidence" />
+        </colgroup>
         <thead>
           <tr>
             <th>Alert ID</th>
             <th>Detected At</th>
             <th>User</th>
+            <th>Event / Alert</th>
             <th>Risk Score</th>
             <th>Risk Level</th>
             <th>Priority</th>
             <th>Status</th>
-            <th>Explanation</th>
-            <th>Details</th>
+            <th>Description</th>
+            <th>Evidence</th>
           </tr>
         </thead>
         <tbody>
           {alerts.map((a) => {
             const isExpanded = expandedId === a.alert_id;
             return (
-              <tr key={a.alert_id} style={{ verticalAlign: "top" }}>
+              <Fragment key={a.alert_id}>
+              <tr className="alert-table-row" style={{ verticalAlign: "top" }}>
                 <td><strong>#{a.alert_id}</strong></td>
-                <td>{a.detected_at ? new Date(a.detected_at).toLocaleString() : "—"}</td>
+                <td className="alert-timestamp">{a.detected_at ? new Date(a.detected_at).toLocaleString(undefined, { timeZone: "Asia/Kolkata" }) : "—"}</td>
                 <td><code>{a.user_name || "SYSTEM"}</code></td>
                 <td>
-                  <strong>{typeof a.risk_score === "number" ? a.risk_score.toFixed(1) : a.risk_score}</strong> / 100
+                  <div>{a.event_category || a.event_code || a.event_source || "Security alert"}</div>
+                  <small style={{ color: "#4527A0", fontWeight: "700" }}>
+                    {getEventAgentMapping(a.event_code, a.event_source || "", a.agent_evidence || {}).label}
+                  </small>
+                </td>
+                <td>
+                  {a.risk_score == null
+                    ? <span title="The live or historical output did not provide a verified numeric score">Score unavailable</span>
+                    : <><strong>{typeof a.risk_score === "number" ? a.risk_score.toFixed(1) : a.risk_score}</strong> / 100</>}
                 </td>
                 <td>
                   <span className={`badge ${String(a.risk_level).toLowerCase()}`}>
@@ -913,7 +1158,7 @@ function AlertTable({ alerts = [], onStatusUpdate }) {
                   </span>
                 </td>
                 <td>
-                  <span className="badge" style={{ background: "#242738", color: "#c4b4ff" }}>
+                  <span className="badge priority-badge">
                     {a.priority}
                   </span>
                 </td>
@@ -922,25 +1167,27 @@ function AlertTable({ alerts = [], onStatusUpdate }) {
                     {a.status}
                   </span>
                 </td>
-                <td style={{ maxWidth: "280px", whiteSpace: "normal" }}>
-                  <p style={{ margin: "0 0 4px", fontSize: "11px", color: "#e0e3f0" }}>{a.explanation}</p>
+                <td className="alert-description">
+                  <p>{a.explanation || "No description provided."}</p>
                   {a.recommended_action && (
-                    <small style={{ color: "#a58aff" }}>Action: {a.recommended_action}</small>
+                    <small>Action: {a.recommended_action}</small>
                   )}
                 </td>
-                <td>
+                <td className="alert-evidence-action">
                   <button
-                    className="filter-btn"
-                    style={{ padding: "4px 8px" }}
+                    className="evidence-toggle"
                     onClick={() => setExpandedId(isExpanded ? null : a.alert_id)}
                   >
                     {isExpanded ? "Hide" : "Evidence"}
                   </button>
-                  {isExpanded && (
-                    <AlertEvidenceDetails alert={a} />
-                  )}
                 </td>
               </tr>
+              {isExpanded && (
+                <tr className="alert-evidence-row">
+                  <td colSpan={10}><AlertEvidenceDetails alert={a} /></td>
+                </tr>
+              )}
+              </Fragment>
             );
           })}
         </tbody>
@@ -953,23 +1200,48 @@ function AlertTable({ alerts = [], onStatusUpdate }) {
    TAB: THREAT ALERTS
    ============================================================ */
 function ThreatAlertsTab({ alerts = [], onRefresh }) {
+  const { authFetch } = useAuth();
   const [levelFilter, setLevelFilter] = useState("ALL");
   const [statusFilter, setStatusFilter] = useState("ALL");
+  const [priorityFilter, setPriorityFilter] = useState("ALL");
+  const [agentFilter, setAgentFilter] = useState("ALL");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [sortField, setSortField] = useState("detected_at");
   const [sortDir, setSortDir] = useState("desc");
   const [dist, setDist] = useState(null);
   const [alertTimeline, setAlertTimeline] = useState(null);
+  const [liveAssessments, setLiveAssessments] = useState([]);
+  const [assessmentError, setAssessmentError] = useState("");
 
   useEffect(() => {
     Promise.all([
       fetch(API.chartDistribution).then(r => r.ok ? r.json() : null),
       fetch(API.chartTimeline).then(r => r.ok ? r.json() : null),
     ]).then(([d, t]) => { setDist(d); setAlertTimeline(t); });
+
+    fetch(API.liveAssessments)
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then((data) => {
+        setLiveAssessments(Array.isArray(data.assessments) ? data.assessments : []);
+        setAssessmentError("");
+      })
+      .catch((err) => setAssessmentError(`Could not load live assessments: ${err.message}`));
   }, [alerts]);
 
   const filtered = alerts.filter((a) => {
     if (levelFilter !== "ALL" && a.risk_level !== levelFilter) return false;
     if (statusFilter !== "ALL" && a.status !== statusFilter) return false;
+    if (priorityFilter !== "ALL" && a.priority !== priorityFilter) return false;
+    if (agentFilter !== "ALL") {
+      const mapping = getEventAgentMapping(a.event_code, a.event_source || "", a.agent_evidence || {});
+      if (!mapping.label.toLowerCase().includes(agentFilter.toLowerCase())) return false;
+    }
+    if (dateFrom && a.detected_at && new Date(a.detected_at) < new Date(`${dateFrom}T00:00:00+05:30`)) return false;
+    if (dateTo && a.detected_at && new Date(a.detected_at) > new Date(`${dateTo}T23:59:59+05:30`)) return false;
     return true;
   }).sort((a, b) => {
     const va = a[sortField] ?? 0;
@@ -1002,6 +1274,62 @@ function ThreatAlertsTab({ alerts = [], onRefresh }) {
         />
       </div>
 
+      <article className="panel">
+        <div className="panel-heading">
+          <div>
+            <h2>Recent Live Event Assessments</h2>
+            <p>Current scores for recent events, including Low-risk activity that is not raised as an alert.</p>
+          </div>
+          <span className="pill">LIVE SCORES</span>
+        </div>
+        {assessmentError ? (
+          <div className="empty-state"><strong>{assessmentError}</strong></div>
+        ) : liveAssessments.length === 0 ? (
+          <div className="empty-state">
+            <strong>No live assessments available</strong>
+            <p>Scores will appear here after the event processor assesses new events.</p>
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Assessed At</th>
+                  <th>Event</th>
+                  <th>Category</th>
+                  <th>User</th>
+                  <th>Risk Score</th>
+                  <th>Risk Level</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                {liveAssessments.map((assessment) => (
+                  <tr key={assessment.assessment_id}>
+                    <td>{assessment.assessed_at ? new Date(assessment.assessed_at).toLocaleString() : "—"}</td>
+                    <td>
+                      <strong>{assessment.event_code || "—"}</strong>
+                      <small style={{ display: "block", color: "#4B5563" }}>{assessment.event_source || "Unknown source"}</small>
+                    </td>
+                    <td>{String(assessment.event_category || "—").replace(/_/g, " ")}</td>
+                    <td><code>{assessment.user_name || "SYSTEM"}</code></td>
+                    <td><strong>{assessment.risk_score ?? "—"}</strong> / 100</td>
+                    <td>
+                      <span className={`badge ${String(assessment.risk_level || "unknown").toLowerCase()}`}>
+                        {assessment.risk_level || "UNKNOWN"}
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: "320px", whiteSpace: "normal" }}>
+                      {assessment.scoring_reason || "No scoring explanation supplied."}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </article>
+
       {/* Timeline chart */}
       {alertTimeline?.alerts?.length > 0 && (
         <article className="panel">
@@ -1021,19 +1349,18 @@ function ThreatAlertsTab({ alerts = [], onRefresh }) {
       </div>
 
       <div className="tab-filter-bar">
-        <span style={{ fontSize: "11px", color: "#858da8", alignSelf: "center", marginRight: "8px" }}>Threat Level:</span>
+        <span style={{ fontSize: "11px", color: "#374151", alignSelf: "center", marginRight: "8px" }}>Threat Level:</span>
         {["ALL", "HIGH", "MEDIUM", "LOW"].map((lvl) => (
           <button
             key={lvl}
             className={`filter-btn ${levelFilter === lvl ? "active" : ""}`}
-            style={lvl !== "ALL" && levelFilter !== lvl ? { borderColor: levelColors[lvl] + "55", color: levelColors[lvl] + "99" } : {}}
             onClick={() => setLevelFilter(lvl)}
           >
             {lvl}
           </button>
         ))}
 
-        <span style={{ fontSize: "11px", color: "#858da8", alignSelf: "center", margin: "0 8px 0 16px" }}>Status:</span>
+        <span style={{ fontSize: "11px", color: "#374151", alignSelf: "center", margin: "0 8px 0 16px" }}>Status:</span>
         {["ALL", "OPEN", "INVESTIGATING", "RESOLVED", "FALSE_POSITIVE"].map((st) => (
           <button
             key={st}
@@ -1044,7 +1371,32 @@ function ThreatAlertsTab({ alerts = [], onRefresh }) {
           </button>
         ))}
 
-        <span style={{ fontSize: "11px", color: "#858da8", alignSelf: "center", margin: "0 8px 0 16px" }}>Sort:</span>
+        <select
+          aria-label="Priority"
+          value={priorityFilter}
+          onChange={(event) => setPriorityFilter(event.target.value)}
+          className="search-input"
+          style={{ maxWidth: "130px", marginLeft: "12px" }}
+        >
+          {["ALL", "P1", "P2", "P3", "UNASSESSED"].map((priority) => (
+            <option key={priority} value={priority}>{priority === "ALL" ? "All priorities" : priority}</option>
+          ))}
+        </select>
+        <select
+          aria-label="Source agent"
+          value={agentFilter}
+          onChange={(event) => setAgentFilter(event.target.value)}
+          className="search-input"
+          style={{ maxWidth: "170px", marginLeft: "8px" }}
+        >
+          {["ALL", "Rule", "Login", "File", "Device", "Network"].map((agent) => (
+            <option key={agent} value={agent}>{agent === "ALL" ? "All agents" : `${agent} Agent`}</option>
+          ))}
+        </select>
+        <input type="date" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)} aria-label="Date from" style={{ marginLeft: "8px" }} />
+        <input type="date" value={dateTo} onChange={(event) => setDateTo(event.target.value)} aria-label="Date to" style={{ marginLeft: "8px" }} />
+
+        <span style={{ fontSize: "11px", color: "#374151", alignSelf: "center", margin: "0 8px 0 16px" }}>Sort:</span>
         <button
           className={`filter-btn ${sortField === "risk_score" ? "active" : ""}`}
           onClick={() => { setSortField("risk_score"); setSortDir(d => d === "desc" ? "asc" : "desc"); }}
@@ -1070,6 +1422,7 @@ function ThreatAlertsTab({ alerts = [], onRefresh }) {
    TAB: USER INTELLIGENCE
    ============================================================ */
 function UserIntelligenceTab() {
+  const { authFetch } = useAuth();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [selectedUser, setSelectedUser] = useState(null);
@@ -1078,18 +1431,18 @@ function UserIntelligenceTab() {
   const [search, setSearch] = useState("");
 
   useEffect(() => {
-    fetch(`${API.userIntelligence}?limit=50`)
+    authFetch(`${API.userIntelligence}?limit=50`)
       .then((r) => r.json())
       .then(setData)
       .catch((err) => console.error("User intel fetch error:", err))
       .finally(() => setLoading(false));
-  }, []);
+  }, [authFetch]);
 
   const viewUserDetail = async (userId) => {
     setSelectedUser(userId);
     setDetailLoading(true);
     try {
-      const resp = await fetch(`/api/users/intelligence/${userId}`);
+      const resp = await authFetch(`/api/users/intelligence/${userId}`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       setUserDetail(await resp.json());
     } catch (err) {
@@ -1181,15 +1534,15 @@ function UserIntelligenceTab() {
                   {users.map((u) => (
                     <tr
                       key={u.user}
-                      style={{ background: selectedUser === u.user ? "#1f1b36" : "transparent" }}
+                      style={{ background: selectedUser === u.user ? "#F3F0FF" : "transparent" }}
                     >
                       <td><strong>{u.user}</strong></td>
                       <td>
                         <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                          <strong style={{ color: u.max_risk_score >= 60 ? "#ff8da5" : u.max_risk_score >= 25 ? "#ffc37e" : "#55d6ad" }}>
+                          <strong style={{ color: u.max_risk_score >= 60 ? "#991B1B" : u.max_risk_score >= 25 ? "#92400E" : "#166534" }}>
                             {u.max_risk_score.toFixed(1)}
                           </strong>
-                          <div style={{ flex: 1, height: "3px", borderRadius: "3px", background: "#1e2235", overflow: "hidden", minWidth: "40px" }}>
+                          <div style={{ flex: 1, height: "3px", borderRadius: "3px", background: "#E5E7EB", overflow: "hidden", minWidth: "40px" }}>
                             <div style={{ height: "100%", width: `${u.max_risk_score}%`, background: u.max_risk_score >= 60 ? "#ff8da5" : u.max_risk_score >= 25 ? "#ffc37e" : "#55d6ad" }} />
                           </div>
                         </div>
@@ -1247,7 +1600,7 @@ function UserIntelligenceTab() {
                   </div>
                   <div className="system-row">
                     <span>Elevated Days:</span>
-                    <strong style={{ color: "#ff8da5" }}>{userDetail.elevated_risk_days}</strong>
+                    <strong style={{ color: "#991B1B" }}>{userDetail.elevated_risk_days}</strong>
                   </div>
                   <div className="system-row">
                     <span>Max Risk:</span>
@@ -1262,12 +1615,12 @@ function UserIntelligenceTab() {
                 {/* Sparkline for user's risk over time */}
                 {userDetail.timeline?.length > 0 && (
                   <div style={{ marginBottom: "16px" }}>
-                    <p style={{ fontSize: "10px", color: "#858da8", marginBottom: "6px" }}>Risk score trend</p>
+                    <p style={{ fontSize: "10px", color: "#4B5563", marginBottom: "6px" }}>Risk score trend</p>
                     <Sparkline
                       data={userDetail.timeline.map(t => Number(t.supervisor_risk_score) || 0)}
                       width={260}
                       height={48}
-                      color="#a58aff"
+                      color="#5B3FD6"
                     />
                   </div>
                 )}
@@ -1285,8 +1638,8 @@ function UserIntelligenceTab() {
                             {item.risk_level} ({Number(item.supervisor_risk_score).toFixed(1)}/100)
                           </span>
                         </div>
-                        <p style={{ margin: "4px 0", fontSize: "11px", color: "#c8ccdc" }}>{item.explanation}</p>
-                        <small style={{ color: "#a58aff" }}>{item.recommended_action}</small>
+                        <p style={{ margin: "4px 0", fontSize: "11px", color: "#374151" }}>{item.explanation}</p>
+                        <small style={{ color: "#4527A0" }}>{item.recommended_action}</small>
                       </div>
                     ))}
                   </div>
@@ -1328,7 +1681,7 @@ function getEventAgentMapping(eventCode, eventSource = "", evidence = {}) {
     return { label: "Device Agent", basis: "Device / removable-media event-domain mapping only; no separate CERT Device Agent output is attached.", verified: false };
   }
   if (["4663", "4656", "4660"].includes(code) || source.includes("file")) {
-    return { label: "File Agent", basis: "File activity event-domain mapping only; no separate CERT File Agent output is attached.", verified: false };
+    return { label: "Live File Activity", basis: "Windows file/object access event mapped to the live rule engine; this is separate from historical CERT File Agent output.", verified: false };
   }
   if (["5156", "5157", "5158"].includes(code) || source.includes("network") || source.includes("http") || source.includes("email")) {
     return { label: "Network Agent", basis: "Network / HTTP / email event-domain mapping only; no separate CERT Network Agent output is attached.", verified: false };
@@ -1374,7 +1727,8 @@ function EvidenceValue({ value }) {
   return <>{String(value)}</>;
 }
 
-function IncidentManagementTab({ alerts = [], onRefresh }) {
+function IncidentManagementTab({ alerts = [], onRefresh, onResolve, fileActivityRefreshKey }) {
+  const { authFetch } = useAuth();
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [updatingId, setUpdatingId] = useState(null);
   const [expandedId, setExpandedId] = useState(null);
@@ -1382,7 +1736,7 @@ function IncidentManagementTab({ alerts = [], onRefresh }) {
   const updateStatus = async (alertId, newStatus) => {
     setUpdatingId(alertId);
     try {
-      const resp = await fetch(`/api/alerts/db/${alertId}/status`, {
+      const resp = await authFetch(`/api/alerts/db/${alertId}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
@@ -1412,7 +1766,7 @@ function IncidentManagementTab({ alerts = [], onRefresh }) {
       <div className="status-banner incident-banner">
         <div>
           <strong>Incident Triage & Investigation Management</strong>
-          <p>Review detection context, inspect supporting evidence and manage the response lifecycle for each persisted alert.</p>
+          <p>Review evidence here. Use Resolve & Notify to record an employee-visible message and private admin notes.</p>
         </div>
         <span className="status-tag">ACTIVE WORKFLOW</span>
       </div>
@@ -1445,6 +1799,8 @@ function IncidentManagementTab({ alerts = [], onRefresh }) {
           ))}
         </div>
       </article>
+
+      <LiveFileActivityPanel refreshToken={fileActivityRefreshKey} />
 
       <div className="tab-filter-bar incident-filters">
         { ["ALL", "OPEN", "INVESTIGATING", "RESOLVED", "FALSE_POSITIVE"].map((st) => (
@@ -1490,7 +1846,7 @@ function IncidentManagementTab({ alerts = [], onRefresh }) {
                     </div>
                     <div className="incident-summary-grid">
                       <div className="incident-summary-primary">
-                        <h3>{evidence.event_category ? labelFor(evidence.event_category) : "Security alert"}</h3>
+                        <h3>{evidence.event_category || a.event_category ? labelFor(evidence.event_category || a.event_category) : "Security alert"}</h3>
                         <p>{a.explanation || "No explanation was supplied for this alert."}</p>
                         <div className="incident-meta-line">
                           <span><b>User</b> {a.user_name || "SYSTEM"}</span>
@@ -1512,7 +1868,7 @@ function IncidentManagementTab({ alerts = [], onRefresh }) {
                     </div>
                     <div className="incident-actions">
                       {a.status !== "INVESTIGATING" && <button className="btn-sm btn-investigate" disabled={updatingId === a.alert_id} onClick={() => updateStatus(a.alert_id, "INVESTIGATING")}>Investigate</button>}
-                      {a.status !== "RESOLVED" && <button className="btn-sm btn-resolve" disabled={updatingId === a.alert_id} onClick={() => updateStatus(a.alert_id, "RESOLVED")}>Resolve</button>}
+                      {a.status !== "RESOLVED" && <button className="btn-sm btn-resolve" disabled={updatingId === a.alert_id} onClick={() => onResolve?.(a.alert_id)}>Resolve & Notify</button>}
                       {a.status !== "FALSE_POSITIVE" && <button className="btn-sm btn-fp" disabled={updatingId === a.alert_id} onClick={() => updateStatus(a.alert_id, "FALSE_POSITIVE")}>False Positive</button>}
                       {a.status !== "OPEN" && <button className="btn-sm btn-reopen" disabled={updatingId === a.alert_id} onClick={() => updateStatus(a.alert_id, "OPEN")}>Reopen</button>}
                     </div>
@@ -1563,7 +1919,10 @@ function IncidentManagementTab({ alerts = [], onRefresh }) {
                         <section className="investigation-section investigation-wide">
                           <h4>Agent-specific evidence</h4>
                           {(() => {
-                            const mapping = getEventAgentMapping(a.event_code || evidence.source_event_code, a.event_source || "", evidence);
+                            const mapping = getEventAgentMapping(a.event_code || evidence.source_event_code, a.event_source || "", {
+                              ...evidence,
+                              event_category: evidence.event_category || a.event_category,
+                            });
                             return (
                               <div className="agent-attribution-grid">
                                 <div className="agent-evidence-card">
@@ -1635,9 +1994,9 @@ function SimulationDashboardTab() {
 
   const scenarios = [
     { key: "suspicious_service_install", name: "Suspicious Service Installation", level: "HIGH", description: "Suspicious service executable, user-writable path and non-standard account." },
-    { key: "correlated_service_persistence", name: "Correlated Service Persistence", level: "MEDIUM", description: "Service installation correlated with an automatic start-type change." },
-    { key: "unusual_hours_login", name: "Unusual Hours Login", level: "LOW", description: "Synthetic successful login at 02:15." },
-    { key: "removable_device", name: "Removable Device Recognition", level: "MEDIUM", description: "Synthetic external device recognition event." },
+    { key: "correlated_service_persistence", name: "Correlated Service Persistence", level: "MEDIUM", description: "Correlated service changes score 40, within the Medium band." },
+    { key: "unusual_hours_login", name: "Unusual Hours Login", level: "MEDIUM", description: "Synthetic successful login at 02:15 IST; configured as a 60-point medium-priority review signal." },
+    { key: "removable_device", name: "Removable Device Recognition", level: "LOW", description: "A single device-recognition event does not prove file transfer." },
     { key: "failed_login", name: "Failed Login Attempt", level: "LOW", description: "Single synthetic failed login attempt." },
   ];
 
@@ -1943,12 +2302,12 @@ function ModelAnalyticsTab() {
                 {[["Precision", card.metrics.precision], ["Recall", card.metrics.recall], ["F1-Score", card.metrics.f1]].map(([label, val]) => (
                   <div key={label}>
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10px", marginBottom: "3px" }}>
-                      <span style={{ color: "#858da8" }}>{label}</span>
-                      <strong style={{ color: label === "Recall" ? "#55d6ad" : label === "Precision" ? "#7dbbff" : "#e0e3f0" }}>
+                      <span style={{ color: "#4B5563" }}>{label}</span>
+                      <strong style={{ color: label === "Recall" ? "#166534" : label === "Precision" ? "#1D4ED8" : "#111827" }}>
                         {(val * 100).toFixed(1)}%
                       </strong>
                     </div>
-                    <div style={{ height: "5px", background: "#1e2235", borderRadius: "4px", overflow: "hidden", marginBottom: "8px" }}>
+                    <div style={{ height: "5px", background: "#E5E7EB", borderRadius: "4px", overflow: "hidden", marginBottom: "8px" }}>
                       <div style={{
                         height: "100%",
                         width: `${val * 100}%`,
@@ -1982,10 +2341,10 @@ function ModelAnalyticsTab() {
           {[["Rule Agent (XGBoost)", 40], ["Login Behavioral Agent", 15], ["File Access Agent", 15], ["Device (USB) Agent", 15], ["Network (HTTP) Agent", 15]].map(([name, pct]) => (
             <div key={name}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", marginBottom: "3px" }}>
-                <span style={{ color: "#9da4bb" }}>{name}</span>
+                <span style={{ color: "#374151" }}>{name}</span>
                 <strong>{pct}%</strong>
               </div>
-              <div style={{ height: "4px", background: "#1e2235", borderRadius: "4px", overflow: "hidden", marginBottom: "8px" }}>
+              <div style={{ height: "4px", background: "#E5E7EB", borderRadius: "4px", overflow: "hidden", marginBottom: "8px" }}>
                 <div style={{ height: "100%", width: `${pct}%`, background: "#7957ef", transition: "width 0.6s" }} />
               </div>
             </div>
@@ -1994,10 +2353,10 @@ function ModelAnalyticsTab() {
           {[["Isolation Forest (Anomaly)", 40, "#55d6ad"], ["Random Forest (Classifier)", 30, "#7dbbff"], ["LSTM (Temporal Sequence)", 30, "#a58aff"]].map(([name, pct, color]) => (
             <div key={name}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", marginBottom: "3px" }}>
-                <span style={{ color: "#9da4bb" }}>{name}</span>
+                <span style={{ color: "#374151" }}>{name}</span>
                 <strong>{pct}%</strong>
               </div>
-              <div style={{ height: "4px", background: "#1e2235", borderRadius: "4px", overflow: "hidden", marginBottom: "8px" }}>
+              <div style={{ height: "4px", background: "#E5E7EB", borderRadius: "4px", overflow: "hidden", marginBottom: "8px" }}>
                 <div style={{ height: "100%", width: `${pct}%`, background: color, transition: "width 0.6s" }} />
               </div>
             </div>
@@ -2011,12 +2370,12 @@ function ModelAnalyticsTab() {
         <article className="panel">
           <div className="panel-heading">
             <div><h2>Supervisor Ground Truth Recall</h2><p>Performance on 32 true malicious days</p></div>
-            <span className="pill" style={{ color: "#55d6ad", background: "#19352f" }}>100% RECALL</span>
+            <span className="pill" style={{ color: "#166534", background: "#DCFCE7" }}>100% RECALL</span>
           </div>
           <div className="system-row"><span>Total Malicious Days in Dataset:</span><strong>32 user-days</strong></div>
-          <div className="system-row"><span>Flagged as HIGH Threat (score ≥ 60):</span><strong style={{ color: "#ff8da5" }}>9 user-days</strong></div>
-          <div className="system-row"><span>Flagged as MEDIUM Threat (score ≥ 25):</span><strong style={{ color: "#ffc37e" }}>23 user-days</strong></div>
-          <div className="system-row"><span>Missed as LOW Threat (&lt; 25):</span><strong style={{ color: "#55d6ad" }}>0 user-days (0%)</strong></div>
+          <div className="system-row"><span>Flagged as HIGH Threat (score ≥ 60):</span><strong style={{ color: "#991B1B" }}>9 user-days</strong></div>
+          <div className="system-row"><span>Flagged as MEDIUM Threat (score ≥ 25):</span><strong style={{ color: "#92400E" }}>23 user-days</strong></div>
+          <div className="system-row"><span>Missed as LOW Threat (&lt; 25):</span><strong style={{ color: "#166534" }}>0 user-days (0%)</strong></div>
           <div className="system-row"><span>Total Evaluated Union Coverage:</span><strong>161,628 user-days</strong></div>
           <div className="system-row"><span>Fallback Domain-Only Days:</span><strong>181,078 user-days</strong></div>
 
@@ -2058,7 +2417,7 @@ function AgentIntelligence({ agents }) {
 
       <div className="agent-grid">
         {Object.entries(results).map(([name, result]) => (
-          <div className="panel agent-card" key={name} style={{ background: "#0e111d" }}>
+          <div className="panel agent-card" key={name} style={{ background: "#FFFFFF" }}>
             <div className="panel-heading">
               <h2>{name}</h2>
               <span className={`pill ${result.available ? "" : "unavailable"}`}>
@@ -2091,24 +2450,16 @@ function AgentIntelligence({ agents }) {
   );
 }
 
-/* ============================================================
-   TAB: SYSTEM STATUS & LIVE MONITOR
-   ============================================================ */
-function SystemStatusTab({ health, onAssess, assessing }) {
+function LiveFileActivityPanel({ refreshToken }) {
   const [data, setData] = useState(null);
-  const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  const [eventTimeline, setEventTimeline] = useState(null);
+  const [error, setError] = useState("");
 
-  const loadEvents = useCallback(async () => {
+  const load = useCallback(async () => {
     try {
-      const [evRes, tlRes] = await Promise.all([
-        fetch(`${API.liveEvents}?limit=100`),
-        fetch(API.chartEventTimeline),
-      ]);
-      if (!evRes.ok) throw new Error(`HTTP ${evRes.status}`);
-      setData(await evRes.ok ? evRes.json() : null);
-      if (tlRes.ok) setEventTimeline(await tlRes.json());
+      const response = await fetch(API.fileActivity);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setData(await response.json());
       setError("");
     } catch (err) {
       setError(err.message);
@@ -2118,8 +2469,366 @@ function SystemStatusTab({ health, onAssess, assessing }) {
   }, []);
 
   useEffect(() => {
+    load();
+  }, [load, refreshToken]);
+
+  const events = data?.events ?? [];
+  const pendingEvents = events.filter((event) => !event.processed_at).length;
+  const isDownload = (event) => {
+    const evidence = event.extracted_evidence || {};
+    return String(evidence.file_operation || "").toUpperCase() === "DOWNLOADED"
+      || evidence.is_browser_download === true;
+  };
+  const downloads = events.filter(isDownload).length;
+  const mediumOrHigh = events.filter((event) =>
+    ["MEDIUM", "HIGH"].includes(event.risk_level)
+  ).length;
+
+  return (
+    <article className="panel incident-file-activity-panel">
+      <div className="panel-heading">
+        <div>
+          <h2>Live File Activity</h2>
+          <p>File telemetry and scored file incidents are reviewed alongside the incident queue. This is separate from historical CERT File Agent output.</p>
+        </div>
+        <button className="refresh-button" onClick={load} disabled={loading}>↻ Refresh activity</button>
+      </div>
+
+      {error && <div className="notice warning">Could not load file activity: {error}</div>}
+
+      <div className="metrics-grid">
+        <Metric label="File Events" value={data?.count ?? "—"} note="Collected Windows file/object events" color="blue" />
+        <Metric label="Downloads Identified" value={downloads} note="Only when a file write/download is supported by evidence" color="purple" />
+        <Metric label="Medium / High" value={mediumOrHigh} note="Current live assessments" color="orange" />
+      </div>
+
+      {pendingEvents > 0 && (
+        <div className="notice warning">
+          {pendingEvents} displayed file event(s) are awaiting classification and scoring. Use the main <strong>Collect &amp; Assess</strong> button; Refresh activity only reloads this list.
+        </div>
+      )}
+
+      {loading ? (
+        <div className="empty-state"><strong>Loading file activity…</strong></div>
+      ) : events.length === 0 ? (
+        <div className="empty-state">
+          <span>📁</span>
+          <strong>No file-audit events are in the database</strong>
+          <p>A Security collector heartbeat means the log is being polled; it does not mean Windows is auditing file access. Enable Audit File System and add an auditing SACL for write/create access on the folder you monitor, then download again. Windows does not backfill downloads made before auditing was configured.</p>
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>User</th>
+                <th>Host</th>
+                <th>Operation</th>
+                <th>File Path</th>
+                <th>Score</th>
+                <th>Risk</th>
+              </tr>
+            </thead>
+            <tbody>
+              {events.map((event) => {
+                const details = event.details || {};
+                const evidence = event.extracted_evidence || {};
+                const filePath = evidence.file_path || details.file_path || details.ObjectName || "";
+                const operation = evidence.file_operation || details.file_operation || "File access";
+                return (
+                  <tr key={event.event_id}>
+                    <td style={{ whiteSpace: "nowrap" }}>{event.event_timestamp ? new Date(event.event_timestamp).toLocaleString() : "—"}</td>
+                    <td><code>{event.user_name || "—"}</code></td>
+                    <td><code>{event.host_name || "—"}</code></td>
+                    <td>{operation}</td>
+                    <td title={filePath || "Path not included in event"} style={{ maxWidth: "360px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {filePath || "Path not included"}
+                    </td>
+                    <td>{event.risk_score == null ? "Not scored" : `${Number(event.risk_score).toFixed(0)} / 100`}</td>
+                    <td>
+                      <span className={`badge ${String(event.risk_level || "unknown").toLowerCase()}`}>
+                        {event.risk_level || "Pending"}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </article>
+  );
+}
+
+/* ============================================================
+   SERVICE HEALTH PANEL — real data from /api/system/health
+   ============================================================ */
+function ServiceHealthPanel() {
+  const [sysHealth, setSysHealth] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const r = await fetch(API.systemHealth);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      setSysHealth(await r.json());
+      setErr("");
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 30000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  const statusClass = (s) => s === "Operational" ? "operational" : s === "Idle" ? "idle" : s === "Degraded" ? "degraded" : s === "Offline" ? "offline" : "unknown";
+
+  const componentOrder = ["backend_api", "postgresql", "collector", "event_processor", "risk_engine", "frontend"];
+
+  if (loading) return <div className="muted" style={{ padding: "16px" }}>Loading service health…</div>;
+  if (err) return <div className="notice warning">System health unavailable: {err}</div>;
+  if (!sysHealth) return null;
+
+  const components = sysHealth.components ?? {};
+
+  return (
+    <article className="panel system-status-panel">
+      <div className="panel-heading system-status-heading">
+        <div>
+          <span className="system-section-kicker">SYSTEM OVERVIEW</span>
+          <h2>Service Health</h2>
+          <p>Current state of the backend, database, collector, and processing services.</p>
+        </div>
+        <span className={`system-overall-badge ${statusClass(sysHealth.overall_status)}`}>
+          <span className="system-overall-dot" />
+          {sysHealth.overall_status ?? "Unknown"}
+        </span>
+      </div>
+      <div className="health-components-grid">
+        {componentOrder.map((key) => {
+          const c = components[key];
+          if (!c) return null;
+          const channels = key === "collector" ? c.active_channels ?? [] : [];
+          return (
+            <section key={key} className={`health-component-card ${statusClass(c.status)}`}>
+              <div className="health-comp-header">
+                <div className="health-comp-title">
+                  <span className="health-status-dot" />
+                  <h3 className="health-comp-name">{c.name}</h3>
+                </div>
+                <span className="health-comp-badge">{c.status ?? "Unknown"}</span>
+              </div>
+              <div className="health-comp-metric">{c.metric ?? "No details available"}</div>
+              <p className="health-comp-desc">{c.description}</p>
+              {c.error && <div className="health-comp-error">{c.error}</div>}
+              {channels.length > 0 && (
+                <div className="health-comp-channels" aria-label="Collector channels currently polling">
+                  <span className="health-comp-channels-label">Channels currently polling</span>
+                  {channels.map((ch) => (
+                    <span key={ch} className="channel-tag">{ch}</span>
+                  ))}
+                </div>
+              )}
+            </section>
+          );
+        })}
+      </div>
+      <div className="health-checked-at">
+        <span className="health-refresh-dot" />
+        Last checked {sysHealth.checked_at ? new Date(sysHealth.checked_at).toLocaleTimeString() : "time unavailable"}
+      </div>
+    </article>
+  );
+}
+
+/* ============================================================
+   CHANNEL STATUS GRID — real data from /api/system/channels
+   ============================================================ */
+function ChannelStatusGrid() {
+  const [channelData, setChannelData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+  const [commandFeedback, setCommandFeedback] = useState("");
+  const collectorCommand = "powershell -NoProfile -ExecutionPolicy Bypass -File .\\src\\collector\\collect_events.ps1";
+
+  const load = useCallback(async () => {
+    try {
+      const r = await fetch(API.systemChannels);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      setChannelData(await r.json());
+      setErr("");
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 30000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  const statusLabel = (s) => ({
+    monitoring: "Monitoring",
+    delayed: "Delayed",
+    recent_activity: "Recent activity",
+    stopped: "Collector stopped",
+    requires_admin: "Requires admin",
+    not_running: "Not running",
+    unknown: "Status unknown",
+  }[s] ?? "Status unknown");
+  const ageLabel = (channel) => {
+    if (!channel.checkpoint_exists) return "No event checkpoint recorded yet";
+    if (channel.age_minutes == null) return "Checkpoint timestamp unavailable";
+    if (channel.age_minutes < 1) return "Checkpoint advanced less than a minute ago";
+    if (channel.age_minutes < 60) return `Checkpoint last advanced ${Math.round(channel.age_minutes)}m ago`;
+    return `Checkpoint last advanced ${Math.round(channel.age_minutes / 60)}h ago`;
+  };
+  const statusClass = (s) => ({
+    monitoring: "monitoring",
+    delayed: "delayed",
+    recent_activity: "recent-activity",
+    stopped: "stopped",
+    requires_admin: "requires-admin",
+    not_running: "not-running",
+  }[s] ?? "unknown");
+  const copyCollectorCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(collectorCommand);
+      setCommandFeedback("Copied. Paste into an elevated PowerShell opened at the project root.");
+    } catch (copyError) {
+      const reason = copyError instanceof Error ? copyError.message : "Clipboard access is unavailable.";
+      setCommandFeedback(`Could not copy the command: ${reason}`);
+    }
+  };
+
+  if (loading) return <div className="muted system-loading">Loading collector channels…</div>;
+  if (err) return <div className="notice warning">Channel status unavailable: {err}</div>;
+  if (!channelData) return null;
+
+  return (
+    <article className="panel system-status-panel">
+      <div className="panel-heading system-status-heading">
+        <div>
+          <span className="system-section-kicker">COLLECTION</span>
+          <h2>Collector Channels</h2>
+          <p>Checkpoint presence and freshness for each monitored Windows event channel.</p>
+        </div>
+        <div className="channel-summary">
+          <span className="channel-summary-badge">
+            {channelData.monitoring_channels ?? 0} of {channelData.total_channels} channels polling
+          </span>
+          <span className="channel-checkpoint-summary">
+            {channelData.active_channels} checkpoints found
+          </span>
+        </div>
+      </div>
+      {(channelData.monitoring_channels ?? 0) < channelData.total_channels && (
+        <div className="collector-guidance">
+          <div>
+            <strong>Continuous collection is not active on every channel</strong>
+            <p>Start the backend first, then run this command in PowerShell opened at the project root. Use an Administrator account for the Security log, and keep the terminal open while collecting.</p>
+          </div>
+          <div className="collector-command">
+            <code>{collectorCommand}</code>
+            <button type="button" className="refresh-button" onClick={copyCollectorCommand}>
+              Copy command
+            </button>
+            {commandFeedback && <span className="collector-command-feedback" role="status">{commandFeedback}</span>}
+          </div>
+        </div>
+      )}
+      <div className="channel-grid">
+        {(channelData.channels ?? []).map((ch) => {
+          const collectorStatus = ch.status ?? "unknown";
+          return (
+            <section key={ch.name} className={`channel-card ${statusClass(collectorStatus)}`}>
+              <div className="channel-card-header">
+                <div className="channel-title-wrap">
+                  <h3 className="channel-name">{ch.name}</h3>
+                  {ch.needs_admin && <span className="channel-admin-badge">Admin access</span>}
+                </div>
+                <span className={`channel-state ${statusClass(collectorStatus)}`}>
+                  <span className="channel-status-dot" />
+                  {statusLabel(collectorStatus)}
+                </span>
+              </div>
+              <p className="channel-desc">{ch.description}</p>
+              <div className="channel-age">{ageLabel(ch)}</div>
+              {ch.checkpoint_exists ? (
+                <div className="channel-checkpoint">
+                  <span>Latest checkpoint</span>
+                  <strong>{ch.checkpoint_value == null ? "Value unavailable" : `#${ch.checkpoint_value.toLocaleString()}`}</strong>
+                </div>
+              ) : (
+                <div className="channel-no-checkpoint">
+                  <strong>No checkpoint recorded</strong>
+                  <span>{ch.needs_admin ? "The Security log requires administrator access." : collectorStatus === "monitoring" ? "Collector is polling; no matching event has advanced the checkpoint yet." : "This channel has not reported a checkpoint yet."}</span>
+                </div>
+              )}
+              {ch.event_ids?.length > 0 && (
+                <div className="channel-event-ids">
+                  <span className="channel-events-label">Tracked event IDs</span>
+                  <div className="channel-event-tags">
+                    {ch.event_ids.map((id) => <span key={id}>{id}</span>)}
+                  </div>
+                </div>
+              )}
+            </section>
+          );
+        })}
+      </div>
+      <div className="health-checked-at">
+        <span className="health-refresh-dot" />
+        Last checked {channelData.checked_at ? new Date(channelData.checked_at).toLocaleTimeString() : "time unavailable"}
+      </div>
+    </article>
+  );
+}
+
+/* ============================================================
+   TAB: SYSTEM STATUS & LIVE MONITOR
+   ============================================================ */
+function SystemStatusTab({ health, onAssess, assessing }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [eventTimeline, setEventTimeline] = useState(null);
+  const [eventCategory, setEventCategory] = useState("ALL");
+
+  const loadEvents = useCallback(async () => {
+    try {
+      const eventUrl = eventCategory === "ALL"
+        ? `${API.liveEvents}?limit=100`
+        : `${API.liveEvents}?event_category=${encodeURIComponent(eventCategory)}&limit=100`;
+      const [evRes, tlRes] = await Promise.all([
+        fetch(eventUrl),
+        fetch(API.chartEventTimeline),
+      ]);
+      if (!evRes.ok) throw new Error(`HTTP ${evRes.status}`);
+      setData(await evRes.json());
+      if (tlRes.ok) setEventTimeline(await tlRes.json());
+      setError("");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [eventCategory]);
+
+  useEffect(() => {
     loadEvents();
-    const timer = setInterval(loadEvents, 5000);
+    const timer = setInterval(loadEvents, 10000);
     return () => clearInterval(timer);
   }, [loadEvents]);
 
@@ -2137,12 +2846,12 @@ function SystemStatusTab({ health, onAssess, assessing }) {
     <section className="agent-page">
       <div className="status-banner">
         <div>
-          <strong>Windows Security Event Monitor & Daemon Status</strong>
-          <p>Real-time feed from PowerShell collector, PostgreSQL pipeline, and continuous live scoring.</p>
+          <strong>Windows Security Event Monitor &amp; Daemon Status</strong>
+          <p>Real-time per-component health from live API endpoints. No hardcoded status values.</p>
         </div>
         <div style={{ display: "flex", gap: "8px" }}>
           <button className="refresh-button" onClick={onAssess} disabled={assessing}>
-            {assessing ? "Scoring..." : "Run Assessment"}
+            {assessing ? "Scoring…" : "⚡ Run Assessment"}
           </button>
         </div>
       </div>
@@ -2152,11 +2861,17 @@ function SystemStatusTab({ health, onAssess, assessing }) {
       )}
 
       <div className="metrics-grid">
-        <Metric label="Events Ingested" value={data?.count ?? "—"} note="Latest records in PostgreSQL" />
-        <Metric label="Categorized" value={events.filter((e) => e.processed_at).length} note="Live processor timestamp verified" color="blue" />
-        <Metric label="Review Signals" value={events.filter((e) => e.signal_status === "REVIEW_SIGNAL").length} note="Service 7040 / 7045 lifecycle" color="orange" />
-        <Metric label="Persisted Alerts" value={health?.live_alerts_count ?? "—"} note="Alerts table count" color="red" />
+        <Metric label="Events Ingested" value={data?.count ?? "—"} note="Fetched records from PostgreSQL" />
+        <Metric label="Categorized" value={events.filter((e) => e.processed_at).length} note="Processed by live event classifier" color="blue" />
+        <Metric label="Review Signals" value={events.filter((e) => e.signal_status === "REVIEW_SIGNAL").length} note="7040 / 7045 / device / logon" color="orange" />
+        <Metric label="Persisted Alerts" value={health?.live_alerts_count ?? "—"} note="MEDIUM + HIGH in alerts table" color="red" />
       </div>
+
+      {/* Real service health cards */}
+      <ServiceHealthPanel />
+
+      {/* Per-channel checkpoint status */}
+      <ChannelStatusGrid />
 
       {/* Event ingestion timeline */}
       {tlBars.length > 0 && (
@@ -2177,17 +2892,39 @@ function SystemStatusTab({ health, onAssess, assessing }) {
         <div className="panel-heading">
           <div>
             <h2>Collected Windows Events</h2>
-            <p>Source: PostgreSQL table security_events with live_event_processing metadata</p>
+            <p>
+              Source: PostgreSQL <code>security_events</code> + <code>live_event_processing</code>
+              {eventCategory === "ALL"
+                ? " (latest 100 overall)"
+                : ` (latest 100 ${eventCategory.replace(/_/g, " ").toLowerCase()} events)`}
+            </p>
           </div>
-          <button className="refresh-button" onClick={loadEvents}>Refresh Table</button>
+          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+            <select
+              className="refresh-button"
+              aria-label="Filter collected Windows events"
+              value={eventCategory}
+              onChange={(event) => setEventCategory(event.target.value)}
+              style={{ background: "#5B3FD6", borderColor: "#5B3FD6", cursor: "pointer" }}
+            >
+              <option value="ALL">All events</option>
+              <option value="DEVICE_ACTIVITY">Device activity</option>
+              <option value="FILE_ACTIVITY">File activity</option>
+            </select>
+            <button className="refresh-button" onClick={loadEvents}>↻ Refresh</button>
+          </div>
         </div>
 
         {loading ? (
-          <p>Loading events...</p>
+          <p className="muted">Loading events…</p>
         ) : events.length === 0 ? (
           <div className="empty-state">
-            <strong>No events returned</strong>
-            <p>The API returned no event records.</p>
+            <span>📡</span>
+            <strong>No events in database</strong>
+            <p>
+              No Windows events have been collected yet. Start the collector:<br />
+              <code>powershell -ExecutionPolicy Bypass -File src\collector\collect_events.ps1</code>
+            </p>
           </div>
         ) : (
           <div className="table-wrap">
@@ -2198,27 +2935,57 @@ function SystemStatusTab({ health, onAssess, assessing }) {
                   <th>Timestamp</th>
                   <th>Host</th>
                   <th>User</th>
-                  <th>Windows Code</th>
+                  <th>Source</th>
+                  <th>Code</th>
                   <th>Category</th>
-                  <th>Signal Status</th>
+                  <th>Signal</th>
+                  {eventCategory === "DEVICE_ACTIVITY" && <th>Device / Action</th>}
+                  {eventCategory === "DEVICE_ACTIVITY" && <th>Risk</th>}
                 </tr>
               </thead>
               <tbody>
-                {events.map((event) => (
-                  <tr key={event.event_id}>
-                    <td><strong>#{event.event_id}</strong></td>
-                    <td>{event.event_timestamp ? new Date(event.event_timestamp).toLocaleString() : "—"}</td>
-                    <td><code>{event.host_name ?? "—"}</code></td>
-                    <td><code>{event.user_name ?? "—"}</code></td>
-                    <td><strong>{event.event_code ?? "—"}</strong></td>
-                    <td>{event.event_category ?? "Pending"}</td>
-                    <td>
-                      <span className={`badge ${event.signal_status === "REVIEW_SIGNAL" ? "medium" : "low"}`}>
-                        {event.signal_status ?? "Pending"}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                {events.map((event) => {
+                  const evidence = event.extracted_evidence || {};
+                  const details = event.details || {};
+                  const deviceName = [
+                    evidence.device_vendor || details.device_vendor,
+                    evidence.device_product || details.device_product,
+                  ].filter(Boolean).join(" ")
+                    || details.device_description
+                    || evidence.device_type
+                    || details.device_type
+                    || "External device";
+                  const deviceAction = evidence.device_action
+                    || details.device_action
+                    || (String(event.event_code) === "6416" ? "Recognized" : `Event ${event.event_code}`);
+
+                  return (
+                    <tr key={event.event_id}>
+                      <td><strong>#{event.event_id}</strong></td>
+                      <td style={{ whiteSpace: "nowrap" }}>{event.event_timestamp ? new Date(event.event_timestamp).toLocaleString() : "—"}</td>
+                      <td><code>{event.host_name ?? "—"}</code></td>
+                      <td><code>{event.user_name ?? "—"}</code></td>
+                      <td style={{ fontSize: "10px", color: "#374151", maxWidth: "180px", overflowWrap: "anywhere" }} title={event.event_source ?? ""}>{event.event_source ?? "—"}</td>
+                      <td><strong>{event.event_code ?? "—"}</strong></td>
+                      <td style={{ fontSize: "10px" }}>{event.event_category ?? <span className="muted">Pending</span>}</td>
+                      <td>
+                        <span className={`badge ${event.signal_status === "REVIEW_SIGNAL" ? "medium" : event.signal_status === "UNCLASSIFIED" ? "false_positive" : "low"}`}>
+                          {event.signal_status ?? "Pending"}
+                        </span>
+                      </td>
+                      {eventCategory === "DEVICE_ACTIVITY" && (
+                        <>
+                          <td>{deviceName}<br /><small>{deviceAction}</small></td>
+                          <td>
+                            {event.risk_level
+                              ? `${event.risk_level}${event.risk_score == null ? "" : ` · ${Number(event.risk_score).toFixed(0)}`}`
+                              : "Pending"}
+                          </td>
+                        </>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

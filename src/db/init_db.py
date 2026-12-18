@@ -44,6 +44,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_security_events_system_source
     ON security_events (source_event_id)
     WHERE source_event_id LIKE 'System-%';
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_security_events_security_source
+    ON security_events (source_event_id)
+    WHERE source_event_id LIKE 'Security-%';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_security_events_kernelpnp_source
+    ON security_events (source_event_id)
+    WHERE source_event_id LIKE 'KernelPnP-%';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_security_events_devicesetup_source
+    ON security_events (source_event_id)
+    WHERE source_event_id LIKE 'DeviceSetup-%';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_security_events_driverframeworks_source
+    ON security_events (source_event_id)
+    WHERE source_event_id LIKE 'DriverFrameworks-%';
+
 
 CREATE TABLE IF NOT EXISTS live_event_processing (
     event_id BIGINT PRIMARY KEY

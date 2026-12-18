@@ -1,6 +1,10 @@
+import asyncio
 import json
 import os
+import re
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -8,7 +12,7 @@ import numpy as np
 import pandas as pd
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -33,6 +37,20 @@ DB_CONFIG = {
     "connect_timeout": 5,
 }
 
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    pipeline_task = asyncio.create_task(_live_pipeline_worker())
+    application.state.live_pipeline_task = pipeline_task
+    try:
+        yield
+    finally:
+        pipeline_task.cancel()
+        try:
+            await pipeline_task
+        except asyncio.CancelledError:
+            pass
+
+
 app = FastAPI(
     title="Insider Threat Detection API",
     description=(
@@ -40,17 +58,27 @@ app = FastAPI(
         "live Windows event processing, and PostgreSQL incident management."
     ),
     version="1.3.0",
+    lifespan=lifespan,
 )
 
 # Mount chart data router
 from src.api.charts import router as charts_router  # noqa: E402
+from src.api.auth import router as auth_router  # noqa: E402
+from src.api.auth import get_current_user, require_role  # noqa: E402
+
 app.include_router(charts_router)
+app.include_router(auth_router)
 
 try:
     from src.api.simulation import router as sim_router
     app.include_router(sim_router)
 except ImportError:
     pass  # simulation module not yet available
+
+from src.api.admin_api import router as admin_router  # noqa: E402
+from src.api.employee_api import router as employee_router  # noqa: E402
+app.include_router(admin_router)
+app.include_router(employee_router)
 
 
 class SecurityEventIn(BaseModel):
@@ -84,11 +112,13 @@ LIVE_ALERT_SELECT = """
         a.event_id,
         a.user_name,
         a.detected_at,
-        a.risk_score,
-        a.risk_level,
-        a.priority,
-        a.explanation,
-        a.recommended_action,
+        COALESCE(ass.risk_score, a.risk_score) AS risk_score,
+        COALESCE(ass.risk_level, a.risk_level) AS risk_level,
+        COALESCE(ass.priority, a.priority) AS priority,
+        COALESCE(ass.scoring_reason, a.explanation) AS explanation,
+        COALESCE(ass.recommended_action, a.recommended_action) AS recommended_action,
+        a.risk_score AS alert_risk_score,
+        a.risk_level AS alert_risk_level,
         a.agent_evidence,
         a.status,
         e.host_name,
@@ -168,8 +198,32 @@ def _fetch_live_alert(conn, alert_id: int):
     ).fetchone()
 
 
+def _read_parquet_with_fallback(path: Path) -> pd.DataFrame:
+    """Read parquet data using any installed engine without hardcoding fastparquet."""
+    engines = ["fastparquet", "pyarrow", None]
+    last_error: Optional[Exception] = None
+
+    for engine in engines:
+        try:
+            if engine is None:
+                return pd.read_parquet(path)
+            return pd.read_parquet(path, engine=engine)
+        except (ImportError, ValueError, TypeError) as exc:
+            last_error = exc
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"Could not read parquet file: {path}")
+
+
+@lru_cache(maxsize=1)
+def _load_alerts_cached(modified_ns: int) -> pd.DataFrame:
+    del modified_ns
+    return _read_parquet_with_fallback(ALERTS_FILE)
+
+
 def load_alerts() -> pd.DataFrame:
-    """Load existing historical alert explanations."""
+    """Load existing historical alert explanations (cached per file mtime)."""
     if not ALERTS_FILE.exists():
         raise HTTPException(
             status_code=503,
@@ -177,7 +231,7 @@ def load_alerts() -> pd.DataFrame:
         )
 
     try:
-        return pd.read_parquet(ALERTS_FILE, engine="fastparquet")
+        return _load_alerts_cached(ALERTS_FILE.stat().st_mtime_ns)
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -257,20 +311,132 @@ def health():
     except psycopg.Error:
         database_status = "unavailable"
 
-    checkpoint_file = PROJECT_ROOT / "data" / "outputs" / "system_event_checkpoint.txt"
-    collector_active = checkpoint_file.exists()
-
-    if database_status != "connected":
-        live_scoring_status = "unknown"
-    elif assessments_table_available:
-        live_scoring_status = "operational"
+    collector_health = system_channels()
+    collector_active = collector_health["active_channels"] > 0
+    collector_channels_active = collector_health["monitoring_channels"]
+    collector_channels_total = collector_health["total_channels"]
+    if collector_channels_active == collector_channels_total:
+        collector_status = "operational"
+    elif collector_channels_active or collector_health["delayed_channels"]:
+        collector_status = "degraded"
     else:
+        collector_status = "offline"
+
+    # Compute pending events (ingested but not yet processed)
+    pending_events_count = max(0, live_events_count - live_processed_count)
+
+    last_collection_at = None
+    last_processing_at = None
+    last_assessment_at = None
+    pending_assessments_count = 0
+    oldest_pending_assessment_at = None
+    pipeline_timestamp_error = None
+    if database_status == "connected":
+        try:
+            with psycopg.connect(**DB_CONFIG, row_factory=dict_row) as conn:
+                row = conn.execute(
+                    "SELECT max(ingested_at) AS last FROM security_events"
+                ).fetchone()
+                if row and row["last"]:
+                    last_collection_at = row["last"].isoformat() if hasattr(
+                        row["last"], "isoformat"
+                    ) else str(row["last"])
+
+                if processing_table_available:
+                    row2 = conn.execute(
+                        "SELECT max(processed_at) AS last FROM live_event_processing"
+                    ).fetchone()
+                    if row2 and row2["last"]:
+                        last_processing_at = row2["last"].isoformat() if hasattr(
+                            row2["last"], "isoformat"
+                        ) else str(row2["last"])
+
+                if processing_table_available and assessments_table_available:
+                    from src.live_processor.live_risk_engine import SCORABLE_EVENT_CATEGORIES
+
+                    category_placeholders = ", ".join(
+                        ["%s"] * len(SCORABLE_EVENT_CATEGORIES)
+                    )
+                    scorable_filter = (
+                        "p.signal_status = 'REVIEW_SIGNAL' "
+                        f"AND p.event_category IN ({category_placeholders})"
+                    )
+                    category_params = tuple(SCORABLE_EVENT_CATEGORIES)
+                    row3 = conn.execute(
+                        f"""
+                        SELECT max(a.assessed_at) AS last,
+                               (
+                                   SELECT count(*)
+                                   FROM live_event_processing p
+                                   LEFT JOIN live_event_assessments a
+                                       ON a.event_id = p.event_id
+                                   WHERE {scorable_filter}
+                                     AND a.event_id IS NULL
+                               ) AS pending_count,
+                               (
+                                   SELECT min(e.event_timestamp)
+                                   FROM live_event_processing p
+                                   JOIN security_events e ON e.event_id = p.event_id
+                                   LEFT JOIN live_event_assessments a
+                                       ON a.event_id = p.event_id
+                                   WHERE {scorable_filter}
+                                     AND a.event_id IS NULL
+                               ) AS oldest_pending
+                        FROM live_event_assessments a
+                        JOIN live_event_processing p ON p.event_id = a.event_id
+                        WHERE {scorable_filter}
+                        """,
+                        (*category_params, *category_params, *category_params),
+                    ).fetchone()
+                    if row3:
+                        if row3["last"]:
+                            last_assessment_at = row3["last"].isoformat()
+                        pending_assessments_count = row3["pending_count"] or 0
+                        if row3["oldest_pending"]:
+                            oldest_pending_assessment_at = row3[
+                                "oldest_pending"
+                            ].isoformat()
+        except psycopg.Error as exc:
+            pipeline_timestamp_error = (
+                "Unable to retrieve live pipeline timestamps or assessment backlog."
+            )
+            print(f"{pipeline_timestamp_error} {exc}", flush=True)
+
+    if database_status != "connected" or pipeline_timestamp_error:
+        live_scoring_status = "unknown"
+    elif not processing_table_available or not assessments_table_available:
         live_scoring_status = "not_configured"
+    else:
+        oldest_pending_age = None
+        if oldest_pending_assessment_at:
+            oldest_pending_age = max(
+                0,
+                (
+                    datetime.now(timezone.utc)
+                    - datetime.fromisoformat(oldest_pending_assessment_at)
+                ).total_seconds(),
+            )
+        scoring_status = _pipeline_activity_status(
+            datetime.fromisoformat(last_assessment_at) if last_assessment_at else None,
+            datetime.now(timezone.utc),
+            pending_assessments_count,
+            oldest_pending_age,
+        )
+        live_scoring_status = scoring_status.lower().replace(" ", "_")
+        if live_scoring_status == "not_configured":
+            live_scoring_status = "idle"
 
     overall_status = "healthy"
     if database_status != "connected":
         overall_status = "degraded"
-    elif not processing_table_available or not assessments_table_available:
+    elif (
+        not processing_table_available
+        or not assessments_table_available
+        or pipeline_timestamp_error
+        or live_scoring_status == "degraded"
+        or _LIVE_PIPELINE_STATE["status"] == "degraded"
+        or collector_status != "operational"
+    ):
         overall_status = "degraded"
 
     return {
@@ -281,12 +447,172 @@ def health():
         "live_scoring_status": live_scoring_status,
         "live_events_count": live_events_count,
         "live_processed_count": live_processed_count,
+        "pending_events_count": pending_events_count,
         "live_alerts_count": live_alerts_count,
         "live_assessments_count": live_assessments_count,
+        "pending_assessments_count": pending_assessments_count,
+        "oldest_pending_assessment_at": oldest_pending_assessment_at,
         "live_processing_table_available": processing_table_available,
         "live_assessments_table_available": assessments_table_available,
         "collector_checkpoint_exists": collector_active,
+        "collector_status": collector_status,
+        "collector_channels_active": collector_channels_active,
+        "collector_channels_total": collector_channels_total,
+        "last_collection_at": last_collection_at,
+        "last_processing_at": last_processing_at,
+        "last_assessment_at": last_assessment_at,
+        "pipeline_timestamp_error": pipeline_timestamp_error,
     }
+
+
+COLLECTOR_HEARTBEAT_ACTIVE_SECONDS = 30
+COLLECTOR_HEARTBEAT_TIMEOUT_SECONDS = 120
+RECENT_CHECKPOINT_ACTIVITY_MINUTES = 5
+PIPELINE_ACTIVITY_ACTIVE_SECONDS = 60 * 60
+
+
+_LIVE_PIPELINE_POLL_SECONDS = 5
+_LIVE_PIPELINE_STATE = {
+    "status": "starting",
+    "last_run_at": None,
+    "last_error": None,
+    "processed_count": 0,
+    "pending_count": None,
+    "assessed_count": 0,
+    "alerts_count": 0,
+}
+
+
+def _process_live_pipeline_batch():
+    from src.live_processor.event_processor import (
+        BATCH_SIZE as PROCESSOR_BATCH_SIZE,
+        process_batch,
+    )
+    from src.live_processor.live_risk_engine import (
+        BATCH_SIZE as RISK_ASSESSMENT_BATCH_SIZE,
+        run_assessment,
+    )
+
+    with psycopg.connect(**DB_CONFIG, row_factory=dict_row) as conn:
+        processed_count = process_batch(conn)
+        pending_count = conn.execute(
+            """
+            SELECT count(*) AS pending_count
+            FROM security_events AS e
+            LEFT JOIN live_event_processing AS p ON p.event_id = e.event_id
+            WHERE p.event_id IS NULL
+            """
+        ).fetchone()["pending_count"]
+
+    assessment_batches = (
+        run_assessment(
+            persist=True,
+            limit=RISK_ASSESSMENT_BATCH_SIZE,
+            oldest_first=True,
+        ),
+        run_assessment(
+            persist=True,
+            limit=min(PROCESSOR_BATCH_SIZE, RISK_ASSESSMENT_BATCH_SIZE),
+            oldest_first=False,
+        ),
+    )
+
+    return {
+        "processed_count": processed_count,
+        "pending_count": pending_count,
+        "assessed_count": sum(
+            batch["assessments_saved"] for batch in assessment_batches
+        ),
+        "alerts_count": sum(
+            batch["alerts_persisted"] for batch in assessment_batches
+        ),
+    }
+
+
+async def _live_pipeline_worker():
+    while True:
+        try:
+            result = await asyncio.to_thread(_process_live_pipeline_batch)
+            _LIVE_PIPELINE_STATE.update(
+                status="operational",
+                last_run_at=datetime.now(timezone.utc),
+                last_error=None,
+                **result,
+            )
+        except Exception as exc:
+            _LIVE_PIPELINE_STATE.update(
+                status="degraded",
+                last_run_at=datetime.now(timezone.utc),
+                last_error=str(exc),
+            )
+            print(f"Live pipeline background pass failed: {exc}", flush=True)
+        await asyncio.sleep(_LIVE_PIPELINE_POLL_SECONDS)
+
+
+def _collector_channel_status(
+    heartbeat_status: str,
+    checkpoint_exists: bool,
+    age_minutes: Optional[float],
+    needs_admin: bool,
+):
+    if heartbeat_status != "not_running":
+        return heartbeat_status
+    if needs_admin and not checkpoint_exists:
+        return "requires_admin"
+    if (
+        checkpoint_exists
+        and age_minutes is not None
+        and age_minutes <= RECENT_CHECKPOINT_ACTIVITY_MINUTES
+    ):
+        return "recent_activity"
+    return "not_running"
+
+
+def _read_collector_heartbeat(outputs_dir: Path, prefix: str, now: datetime):
+    heartbeat_file = outputs_dir / f"{prefix}_heartbeat.txt"
+    try:
+        last_seen = datetime.fromtimestamp(heartbeat_file.stat().st_mtime, tz=timezone.utc)
+    except FileNotFoundError:
+        return {"status": "not_running", "last_seen": None, "age_seconds": None}
+    except OSError:
+        return {"status": "unknown", "last_seen": None, "age_seconds": None}
+
+    age_seconds = max(0, (now - last_seen).total_seconds())
+    if age_seconds <= COLLECTOR_HEARTBEAT_ACTIVE_SECONDS:
+        status = "monitoring"
+    elif age_seconds <= COLLECTOR_HEARTBEAT_TIMEOUT_SECONDS:
+        status = "delayed"
+    else:
+        status = "stopped"
+
+    return {
+        "status": status,
+        "last_seen": last_seen,
+        "age_seconds": round(age_seconds, 1),
+    }
+
+
+def _pipeline_activity_status(
+    last_activity: Optional[datetime],
+    now: datetime,
+    pending_count: int = 0,
+    pending_age_seconds: Optional[float] = None,
+):
+    if (
+        pending_count
+        and pending_age_seconds is not None
+        and pending_age_seconds >= PIPELINE_ACTIVITY_ACTIVE_SECONDS
+    ):
+        return "Degraded"
+    if last_activity is None:
+        return "Degraded" if pending_count else "Not configured"
+
+    age_seconds = max(0, (now - last_activity).total_seconds())
+    if pending_count and age_seconds >= PIPELINE_ACTIVITY_ACTIVE_SECONDS:
+        return "Degraded"
+    if age_seconds < PIPELINE_ACTIVITY_ACTIVE_SECONDS:
+        return "Operational"
+    return "Idle"
 
 
 @app.get("/api/system/health", tags=["System"])
@@ -296,9 +622,6 @@ def system_health():
     Each component reports status, last_check, metric, and description.
     Never exposes DB credentials.
     """
-    from datetime import datetime, timezone, timedelta
-    import subprocess
-
     now = datetime.now(timezone.utc)
     components = {}
 
@@ -340,31 +663,152 @@ def system_health():
         "error": db_error,
     }
 
-    # 3. Windows Event Collector (checkpoint file age)
-    checkpoint_file = PROJECT_ROOT / "data" / "outputs" / "system_event_checkpoint.txt"
+    # 3. Windows Event Collector — check all multi-channel checkpoint files
+    # The multi-channel collector (collect_events.ps1) uses per-channel checkpoint files.
+    # Legacy collect_system_events.ps1 uses system_event_checkpoint.txt.
+    _CHANNEL_CHECKPOINTS = {
+        "System": "System_checkpoint.txt",
+        "Security": "Security_checkpoint.txt",
+        "KernelPnP": "KernelPnP_checkpoint.txt",
+        "DeviceSetup": "DeviceSetup_checkpoint.txt",
+        "DriverFrameworks": "DriverFrameworks_checkpoint.txt",
+    }
+    _LEGACY_CHECKPOINT = "system_event_checkpoint.txt"
+
+    outputs_dir = PROJECT_ROOT / "data" / "outputs"
+    checkpoint_channels = []
+    monitored_channels = []
+    delayed_channels = []
+    heartbeat_states = {}
+    newest_checkpoint_mtime = None
+
+    for ch_name, ch_file in _CHANNEL_CHECKPOINTS.items():
+        cp = outputs_dir / ch_file
+        if cp.exists():
+            checkpoint_channels.append(ch_name)
+            try:
+                mtime = datetime.fromtimestamp(cp.stat().st_mtime, tz=timezone.utc)
+                if newest_checkpoint_mtime is None or mtime > newest_checkpoint_mtime:
+                    newest_checkpoint_mtime = mtime
+            except OSError:
+                pass
+
+        heartbeat = _read_collector_heartbeat(outputs_dir, ch_name, now)
+        heartbeat_states[ch_name] = heartbeat
+        if heartbeat["status"] == "monitoring":
+            monitored_channels.append(ch_name)
+        elif heartbeat["status"] == "delayed":
+            delayed_channels.append(ch_name)
+
+    # Also consider the legacy checkpoint if no multi-channel ones found
+    if not checkpoint_channels:
+        legacy_cp = outputs_dir / _LEGACY_CHECKPOINT
+        if legacy_cp.exists():
+            checkpoint_channels = ["System (legacy)"]
+            try:
+                newest_checkpoint_mtime = datetime.fromtimestamp(
+                    legacy_cp.stat().st_mtime, tz=timezone.utc
+                )
+            except OSError:
+                pass
+
     collector_status = "Not configured"
-    collector_metric = "No checkpoint found"
+    collector_metric = "No checkpoint files found"
     collector_error = None
-    if checkpoint_file.exists():
-        mtime = datetime.fromtimestamp(checkpoint_file.stat().st_mtime, tz=timezone.utc)
-        age_minutes = (now - mtime).total_seconds() / 60
-        if age_minutes < 2:
-            collector_status = "Operational"
-            collector_metric = f"Last event collected {int(age_minutes * 60)}s ago"
-        elif age_minutes < 60:
-            collector_status = "Degraded"
-            collector_metric = f"Last event collected {int(age_minutes)}m ago"
+    heartbeat_ages = [
+        state["age_seconds"]
+        for state in heartbeat_states.values()
+        if state["age_seconds"] is not None
+    ]
+    newest_heartbeat_age = min(heartbeat_ages) if heartbeat_ages else None
+    missing_channels = [
+        name for name, state in heartbeat_states.items()
+        if state["status"] not in ("monitoring", "delayed")
+    ]
+    checkpoint_summary = f"{len(checkpoint_channels)}/5 checkpoints"
+    checkpoint_age_summary = None
+    checkpoint_age_minutes = None
+    if newest_checkpoint_mtime is not None:
+        checkpoint_age_minutes = max(
+            0, (now - newest_checkpoint_mtime).total_seconds() / 60
+        )
+        if checkpoint_age_minutes < 60:
+            checkpoint_age_summary = (
+                f"checkpoint last advanced {int(checkpoint_age_minutes)}m ago"
+            )
         else:
-            collector_status = "Offline"
-            collector_metric = f"No collection for {int(age_minutes / 60)}h {int(age_minutes % 60)}m"
-            collector_error = "Collector appears stopped"
+            checkpoint_age_summary = (
+                f"checkpoint last advanced {int(checkpoint_age_minutes / 60)}h ago"
+            )
+
+    if newest_heartbeat_age is None:
+        if checkpoint_channels:
+            if (
+                checkpoint_age_minutes is not None
+                and checkpoint_age_minutes <= RECENT_CHECKPOINT_ACTIVITY_MINUTES
+            ):
+                collector_status = "Degraded"
+                collector_metric = (
+                    f"Recent collection activity · no continuous heartbeat · "
+                    f"{checkpoint_summary}"
+                )
+                collector_error = (
+                    "Recent checkpoints do not confirm continuous collector polling."
+                )
+            else:
+                collector_status = "Offline"
+                collector_metric = (
+                    f"Collector not running · {checkpoint_age_summary} · {checkpoint_summary}"
+                    if checkpoint_age_summary
+                    else f"Collector not running · {checkpoint_summary}"
+                )
+                collector_error = "No collector polling heartbeat has been received."
+        else:
+            collector_metric = "No collector heartbeat or checkpoint files"
+    elif newest_heartbeat_age > COLLECTOR_HEARTBEAT_TIMEOUT_SECONDS:
+        collector_status = "Offline"
+        collector_metric = (
+            f"Collector stopped · last poll {int(newest_heartbeat_age / 60)}m ago · "
+            f"{checkpoint_summary}"
+        )
+        collector_error = "Collector heartbeat expired."
+    else:
+        monitored_count = len(monitored_channels)
+        missing_summary = ""
+        if "Security" in missing_channels:
+            missing_summary = " · Security requires administrator access"
+        elif missing_channels:
+            missing_summary = f" · {', '.join(missing_channels)} not polling"
+
+        if newest_heartbeat_age > COLLECTOR_HEARTBEAT_ACTIVE_SECONDS:
+            collector_status = "Degraded"
+            collector_error = "Collector heartbeat is delayed."
+        elif missing_channels or delayed_channels:
+            collector_status = "Degraded"
+            if missing_channels:
+                collector_error = "One or more event channels are not being polled."
+            else:
+                collector_error = "One or more channel heartbeats are delayed."
+        else:
+            collector_status = "Operational"
+
+        collector_metric = (
+            f"Polling {monitored_count}/{len(_CHANNEL_CHECKPOINTS)} channels · "
+            f"heartbeat {int(newest_heartbeat_age)}s ago{missing_summary}"
+        )
+
     components["collector"] = {
         "name": "Windows Event Collector",
         "status": collector_status,
-        "description": "PowerShell collector reading Windows System log (Service Control Manager events).",
+        "description": "PowerShell multi-channel collector (System, Security, KernelPnP, DeviceSetup, DriverFrameworks).",
         "metric": collector_metric,
         "last_check": now.isoformat(),
         "error": collector_error,
+        "active_channels": monitored_channels,
+        "delayed_channels": delayed_channels,
+        "checkpoint_channels": checkpoint_channels,
+        "channel_count": len(monitored_channels),
+        "last_heartbeat_age_seconds": newest_heartbeat_age,
     }
 
     # 4. Live Event Processor
@@ -375,24 +819,71 @@ def system_health():
         try:
             with psycopg.connect(**DB_CONFIG, row_factory=dict_row) as conn:
                 row = conn.execute(
-                    "SELECT count(*) AS n, max(processed_at) AS last FROM live_event_processing"
+                    "SELECT count(p.event_id) AS n, max(p.processed_at) AS last, "
+                    "count(*) FILTER (WHERE p.event_id IS NULL) AS pending, "
+                    "min(e.event_timestamp) FILTER (WHERE p.event_id IS NULL) AS oldest_pending "
+                    "FROM security_events e "
+                    "LEFT JOIN live_event_processing p ON p.event_id = e.event_id"
                 ).fetchone()
                 count = row["n"] or 0
                 last = row["last"]
-                if last:
+                pending_count = row["pending"] or 0
+                oldest_pending = row["oldest_pending"]
+                pending_age_seconds = (
+                    max(0, (now - oldest_pending).total_seconds())
+                    if oldest_pending
+                    else None
+                )
+                processor_status = _pipeline_activity_status(
+                    last,
+                    now,
+                    pending_count,
+                    pending_age_seconds,
+                )
+                if last and pending_count:
                     age_min = (now - last).total_seconds() / 60
-                    processor_status = "Operational" if age_min < 60 else "Degraded"
-                    processor_metric = f"{count:,} events processed · last {int(age_min)}m ago"
-                elif count == 0:
-                    processor_status = "Not configured"
+                    age_label = f"{int(age_min)}m ago" if age_min < 60 else f"{int(age_min / 60)}h ago"
+                    pending_label = (
+                        f"oldest pending {int(pending_age_seconds / 3600)}h ago"
+                        if pending_age_seconds is not None
+                        and pending_age_seconds >= 3600
+                        else None
+                    )
+                    processor_metric = (
+                        f"{count:,} processed · {pending_count:,} pending"
+                        f"{' · ' + pending_label if pending_label else ''} · last {age_label}"
+                    )
+                    if processor_status == "Degraded":
+                        processor_error = (
+                            "Pending events are more than one hour old; the processing "
+                            "queue is behind."
+                        )
+                elif last:
+                    age_min = (now - last).total_seconds() / 60
+                    age_label = f"{int(age_min)}m ago" if age_min < 60 else f"{int(age_min / 60)}h ago"
+                    processor_metric = (
+                        f"No pending events · {count:,} processed · last {age_label}"
+                        if processor_status == "Idle"
+                        else f"{count:,} events processed · last {age_label}"
+                    )
+                elif pending_count:
+                    processor_metric = f"{pending_count:,} events pending processing"
+                    processor_error = "Events are waiting for the processor."
+                else:
                     processor_metric = "No events processed yet"
+                if _LIVE_PIPELINE_STATE["status"] == "degraded":
+                    processor_status = "Degraded"
+                    processor_error = (
+                        "Background pipeline pass failed: "
+                        + (_LIVE_PIPELINE_STATE["last_error"] or "error unavailable")
+                    )
         except psycopg.Error as exc:
             processor_status = "Degraded"
             processor_error = "Could not query processing table"
     components["event_processor"] = {
         "name": "Live Event Processor",
         "status": processor_status,
-        "description": "Classifies collected Windows events (Service Install, Start-Type Change) into review signals.",
+        "description": "Classifies collected Windows events into activity categories and review signals.",
         "metric": processor_metric,
         "last_check": now.isoformat(),
         "error": processor_error,
@@ -404,21 +895,77 @@ def system_health():
     engine_error = None
     if db_status == "Operational":
         try:
+            from src.live_processor.live_risk_engine import SCORABLE_EVENT_CATEGORIES
+
+            category_placeholders = ", ".join(
+                ["%s"] * len(SCORABLE_EVENT_CATEGORIES)
+            )
+            scorable_filter = (
+                "p.signal_status = 'REVIEW_SIGNAL' "
+                f"AND p.event_category IN ({category_placeholders})"
+            )
+            category_params = tuple(SCORABLE_EVENT_CATEGORIES)
             with psycopg.connect(**DB_CONFIG, row_factory=dict_row) as conn:
                 row = conn.execute(
-                    "SELECT count(*) AS n, max(assessed_at) AS last, "
-                    "count(*) FILTER (WHERE risk_level = 'HIGH') AS hi, "
-                    "count(*) FILTER (WHERE risk_level = 'MEDIUM') AS med "
-                    "FROM live_event_assessments"
+                    f"""
+                    SELECT count(*) AS n,
+                           max(a.assessed_at) AS last,
+                           count(*) FILTER (WHERE a.risk_level = 'HIGH') AS hi,
+                           count(*) FILTER (WHERE a.risk_level = 'MEDIUM') AS med,
+                           (
+                               SELECT count(*)
+                               FROM live_event_processing p
+                               LEFT JOIN live_event_assessments a
+                                   ON a.event_id = p.event_id
+                               WHERE {scorable_filter}
+                                 AND a.event_id IS NULL
+                           ) AS awaiting,
+                           (
+                               SELECT min(e.event_timestamp)
+                               FROM live_event_processing p
+                               JOIN security_events e ON e.event_id = p.event_id
+                               LEFT JOIN live_event_assessments a
+                                   ON a.event_id = p.event_id
+                               WHERE {scorable_filter}
+                                 AND a.event_id IS NULL
+                           ) AS oldest_awaiting
+                    FROM live_event_assessments a
+                    JOIN live_event_processing p ON p.event_id = a.event_id
+                    WHERE {scorable_filter}
+                    """,
+                    (*category_params, *category_params, *category_params),
                 ).fetchone()
                 count = row["n"] or 0
                 last = row["last"]
                 hi = row["hi"] or 0
                 med = row["med"] or 0
+                awaiting_count = row["awaiting"] or 0
+                oldest_awaiting = row["oldest_awaiting"]
+                awaiting_age_seconds = (
+                    max(0, (now - oldest_awaiting).total_seconds())
+                    if oldest_awaiting
+                    else None
+                )
                 if last:
                     age_min = (now - last).total_seconds() / 60
-                    engine_status = "Operational" if age_min < 60 else "Degraded"
-                    engine_metric = f"{count:,} assessed · {hi} HIGH · {med} MEDIUM"
+                    engine_status = _pipeline_activity_status(last, now)
+                    if (
+                        awaiting_count
+                        and awaiting_age_seconds is not None
+                        and awaiting_age_seconds >= PIPELINE_ACTIVITY_ACTIVE_SECONDS
+                    ):
+                        engine_status = "Degraded"
+                    age_label = f"{int(age_min)}m ago" if age_min < 60 else f"{int(age_min / 60)}h ago"
+                    engine_metric = (
+                        f"{count:,} assessed · {hi} HIGH · {med} MEDIUM"
+                        f"{f' · {awaiting_count:,} awaiting assessment' if awaiting_count else ''}"
+                        f" · last run {age_label}"
+                    )
+                    if engine_status == "Degraded":
+                        engine_error = (
+                            "Processed events are more than one hour old and still "
+                            "awaiting risk assessment."
+                        )
                 elif count == 0:
                     engine_status = "Not configured"
                     engine_metric = "No assessments yet"
@@ -428,18 +975,18 @@ def system_health():
     components["risk_engine"] = {
         "name": "Live Risk Engine",
         "status": engine_status,
-        "description": "Rule-based Windows service lifecycle scorer with event correlation (LIVE_WINDOWS_SERVICE_RULE).",
+        "description": "Scores supported Windows service, logon, device, and file review signals (LIVE_WINDOWS_SERVICE_RULE).",
         "metric": engine_metric,
         "last_check": now.isoformat(),
         "error": engine_error,
     }
 
-    # 6. Frontend
+    # 6. Frontend (the backend cannot independently probe the browser app)
     components["frontend"] = {
         "name": "Frontend Application",
-        "status": "Operational",
-        "description": "React + Vite dashboard served on localhost:5173.",
-        "metric": "React 19 · Vite dev server",
+        "status": "Not configured",
+        "description": "Frontend availability is not checked by the backend.",
+        "metric": "No frontend health probe configured",
         "last_check": now.isoformat(),
         "error": None,
     }
@@ -450,7 +997,7 @@ def system_health():
         overall = "Degraded"
     elif "Degraded" in statuses:
         overall = "Degraded"
-    elif all(s in ("Operational", "Not configured") for s in statuses):
+    elif all(s in ("Operational", "Idle", "Not configured") for s in statuses):
         overall = "Operational"
     else:
         overall = "Unknown"
@@ -500,9 +1047,20 @@ def list_alerts(
     date_to: Optional[date] = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_user),
 ):
     """Historical CERT supervisor alerts. Separate from live Windows alerts."""
     df = load_alerts()
+
+    if current_user["role"] == "employee":
+        cert_user_id = current_user.get("cert_user_id")
+        if not cert_user_id:
+            df = df.iloc[0:0]
+        elif "user" in df.columns:
+            df = df[
+                df["user"].astype(str).str.upper()
+                == str(cert_user_id).strip().upper()
+            ]
 
     if risk_level and "risk_level" in df.columns:
         df = df[
@@ -552,8 +1110,18 @@ def list_alerts(
     "/api/alerts/{user_id}/{event_day}",
     tags=["Historical Investigation"],
 )
-def get_user_day_alert(user_id: str, event_day: date):
+def get_user_day_alert(
+    user_id: str,
+    event_day: date,
+    current_user: dict = Depends(get_current_user),
+):
     df = load_alerts()
+    if current_user["role"] == "employee":
+        cert_user_id = current_user.get("cert_user_id")
+        if not cert_user_id:
+            raise HTTPException(status_code=403, detail="No verified historical CERT identity is mapped to this account.")
+        if str(cert_user_id).strip().upper() != user_id.strip().upper():
+            raise HTTPException(status_code=403, detail="You can only access your own historical alerts.")
 
     required = {"user", "day"}
     if not required.issubset(df.columns):
@@ -586,20 +1154,27 @@ def create_event(event: SecurityEventIn):
     else:
         timestamp = timestamp.astimezone(timezone.utc)
 
-    is_system_event = (
-        event.source_event_id is not None
-        and event.source_event_id.startswith("System-")
-    )
+    # Source prefixes with partial unique indexes for deduplication
+    KNOWN_PREFIXES = ("System-", "Security-", "KernelPnP-", "DeviceSetup-", "DriverFrameworks-")
 
-    if is_system_event:
-        sql = """
+    source_prefix = None
+    if event.source_event_id:
+        for pfx in KNOWN_PREFIXES:
+            if event.source_event_id.startswith(pfx):
+                source_prefix = pfx
+                break
+
+    if source_prefix:
+        # Use ON CONFLICT with the partial unique index for this prefix
+        # Note: In psycopg3, literal % must be escaped as %% in query strings with parameters
+        sql = f"""
             INSERT INTO security_events (
                 source_event_id, event_timestamp, host_name, user_name,
                 event_source, event_type, event_code, details
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (source_event_id)
-                WHERE source_event_id LIKE 'System-%%'
+                WHERE source_event_id LIKE '{source_prefix}%%'
             DO NOTHING
             RETURNING event_id, ingested_at
         """
@@ -628,7 +1203,7 @@ def create_event(event: SecurityEventIn):
         with get_connection() as conn:
             row = conn.execute(sql, params).fetchone()
 
-            if row is None and is_system_event:
+            if row is None and source_prefix:
                 row = conn.execute(
                     """
                     SELECT event_id, ingested_at
@@ -672,6 +1247,7 @@ def list_events(
     user_name: Optional[str] = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_user),
 ):
     sql = """
         SELECT event_id, source_event_id, event_timestamp, ingested_at,
@@ -681,7 +1257,13 @@ def list_events(
     """
     params = []
 
-    if user_name:
+    if current_user["role"] == "employee":
+        identifier = current_user.get("monitored_username") or current_user.get("employee_id")
+        if not identifier:
+            return {"limit": limit, "offset": offset, "events": []}
+        sql += " WHERE (LOWER(user_name) = LOWER(%s) OR LOWER(SPLIT_PART(user_name, CHR(92), 2)) = LOWER(%s))"
+        params.extend([identifier, identifier.rsplit("\\", 1)[-1]])
+    elif user_name:
         sql += " WHERE user_name = %s"
         params.append(user_name)
 
@@ -718,25 +1300,46 @@ def list_database_alerts(
     ),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_user),
 ):
     sql = """
-        SELECT alert_id, event_id, user_name, detected_at, risk_score,
-               risk_level, priority, explanation, recommended_action,
-               agent_evidence, status
-        FROM security_alerts
+        SELECT a.alert_id, a.event_id, a.user_name, a.detected_at,
+               COALESCE(ass.risk_score, a.risk_score) AS risk_score,
+               COALESCE(ass.risk_level, a.risk_level) AS risk_level,
+               COALESCE(ass.priority, a.priority) AS priority,
+               COALESCE(ass.scoring_reason, a.explanation) AS explanation,
+               COALESCE(ass.recommended_action, a.recommended_action) AS recommended_action,
+               a.risk_score AS alert_risk_score,
+               a.risk_level AS alert_risk_level,
+               a.agent_evidence, a.status,
+               e.event_code, e.event_source, p.event_category
+        FROM security_alerts AS a
+        LEFT JOIN security_events AS e ON e.event_id = a.event_id
+        LEFT JOIN live_event_processing AS p ON p.event_id = a.event_id
+        LEFT JOIN live_event_assessments AS ass ON ass.event_id = a.event_id
         WHERE 1=1
     """
     params = []
 
+    if current_user["role"] == "employee":
+        identifier = current_user.get("monitored_username") or current_user.get("employee_id")
+        if not identifier:
+            return {"limit": limit, "offset": offset, "count": 0, "alerts": []}
+        sql += (
+            " AND (LOWER(a.user_name) = LOWER(%s) "
+            "OR LOWER(SPLIT_PART(a.user_name, CHR(92), 2)) = LOWER(%s))"
+        )
+        params.extend([identifier, identifier.rsplit("\\", 1)[-1]])
+
     if risk_level:
-        sql += " AND risk_level = %s"
+        sql += " AND COALESCE(ass.risk_level, a.risk_level) = %s"
         params.append(risk_level)
 
     if status:
-        sql += " AND status = %s"
+        sql += " AND a.status = %s"
         params.append(status)
 
-    sql += " ORDER BY detected_at DESC, alert_id DESC LIMIT %s OFFSET %s"
+    sql += " ORDER BY a.detected_at DESC, a.alert_id DESC LIMIT %s OFFSET %s"
     params.extend([limit, offset])
 
     try:
@@ -759,7 +1362,11 @@ def list_database_alerts(
 
 
 @app.patch("/api/alerts/db/{alert_id}/status", tags=["Database Alerts"])
-def update_alert_status(alert_id: int, body: AlertStatusUpdate):
+def update_alert_status(
+    alert_id: int,
+    body: AlertStatusUpdate,
+    current_user: dict = Depends(require_role("admin")),
+):
     """Update status of a persisted security alert (Incident Management)."""
     try:
         with get_connection() as conn:
@@ -792,8 +1399,12 @@ def update_alert_status(alert_id: int, body: AlertStatusUpdate):
 @app.get("/api/live/events", tags=["Live Monitoring"])
 def list_live_events(
     limit: int = Query(default=100, ge=1, le=500),
+    event_category: Optional[str] = Query(
+        default=None,
+        pattern="^(FILE_ACTIVITY|DEVICE_ACTIVITY|NETWORK_CONNECTION|NETWORK_BLOCKED|LOGON_SUCCESS|LOGON_FAILURE)$",
+    ),
 ):
-    """Return collected Windows events and their processing results."""
+    """Return collected Windows events, optionally filtered by live activity category."""
 
     sql = """
         SELECT
@@ -811,20 +1422,44 @@ def list_live_events(
             p.event_category,
             p.signal_status,
             p.classification_reason,
-            p.evidence
+            p.evidence,
+            ass.risk_score,
+            ass.risk_level,
+            ass.extracted_evidence
         FROM security_events AS e
         LEFT JOIN live_event_processing AS p
             ON p.event_id = e.event_id
-        ORDER BY e.event_timestamp DESC, e.event_id DESC
-        LIMIT %s
+        LEFT JOIN live_event_assessments AS ass
+            ON ass.event_id = e.event_id
     """
+    params = []
+    if event_category == "FILE_ACTIVITY":
+        sql += """
+            WHERE p.event_category = %s
+               OR (
+                   e.event_code IN ('4663', '4656')
+                   AND e.event_source = 'Microsoft-Windows-Security-Auditing'
+               )
+        """
+        params.append(event_category)
+    elif event_category in (
+        "DEVICE_ACTIVITY",
+        "NETWORK_CONNECTION",
+        "NETWORK_BLOCKED",
+        "LOGON_SUCCESS",
+        "LOGON_FAILURE",
+    ):
+        sql += " WHERE p.event_category = %s"
+        params.append(event_category)
+    sql += " ORDER BY e.event_timestamp DESC, e.event_id DESC LIMIT %s"
+    params.append(limit)
 
     try:
         with psycopg.connect(
             **DB_CONFIG,
             row_factory=dict_row,
         ) as conn:
-            rows = conn.execute(sql, (limit,)).fetchall()
+            rows = conn.execute(sql, params).fetchall()
 
         return {
             "count": len(rows),
@@ -867,33 +1502,80 @@ def trigger_live_assessment(persist: bool = Query(default=True)):
 @app.post("/api/live/collect", tags=["Live Monitoring"])
 def trigger_live_collection():
     """
-    Execute an on-demand live Windows event collection and processing pass:
-    1. Collects latest Windows System events into security_events using collect_system_events.ps1 -Once.
-    2. Runs live event processor to categorize events into live_event_processing.
-    3. Runs live risk engine to correlate, score, and persist any new alerts into security_alerts.
+    Run an on-demand Windows event collection, processing, and assessment pass.
     """
     import subprocess
-    collector_script = PROJECT_ROOT / "src" / "collector" / "collect_system_events.ps1"
 
-    # 1. Run collector pass
+    collector_script = PROJECT_ROOT / "src" / "collector" / "collect_events.ps1"
+    collector = {
+        "status": "failed",
+        "exit_code": None,
+        "security_channel": "unknown",
+        "new_events_collected": 0,
+        "message": "Collector did not run.",
+    }
+
     try:
-        cmd = ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(collector_script), "-Once", "-BatchSize", "50"]
-        subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-    except Exception as exc:
-        print(f"Collector pass warning: {exc}", flush=True)
+        cmd = [
+            "powershell",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(collector_script),
+            "-Once",
+            "-BatchSize",
+            "50",
+        ]
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        collector = _collector_run_summary(
+            result.returncode,
+            result.stdout or "",
+            result.stderr or "",
+        )
+    except subprocess.TimeoutExpired:
+        collector["message"] = "Collector timed out after 30 seconds."
+    except OSError:
+        collector["message"] = "Could not start PowerShell collector; inspect backend logs."
 
-    # 2. Run processor pass
     processed_count = 0
+    pending_event_count = None
+    processor_status = "completed"
     try:
-        from src.live_processor.event_processor import process_batch, initialize_processor_table
+        from src.live_processor.event_processor import (
+            BATCH_SIZE as PROCESSOR_BATCH_SIZE,
+            initialize_processor_table,
+            process_batch,
+        )
         with psycopg.connect(**DB_CONFIG, row_factory=dict_row) as conn:
             initialize_processor_table(conn)
-            processed_count = process_batch(conn)
+            processed_count, _ = _drain_processor_batches(
+                conn,
+                process_batch,
+                batch_size=PROCESSOR_BATCH_SIZE,
+            )
+            pending_event_count = conn.execute(
+                """
+                SELECT count(*) AS pending_count
+                FROM security_events AS e
+                LEFT JOIN live_event_processing AS p
+                    ON p.event_id = e.event_id
+                WHERE p.event_id IS NULL
+                """
+            ).fetchone()["pending_count"]
+        if pending_event_count:
+            processor_status = "partial"
     except Exception as exc:
         print(f"Processor pass warning: {exc}", flush=True)
+        processor_status = "failed"
 
-    # 3. Run assessment pass
     summary = {}
+    assessment_status = "completed"
     try:
         from src.live_processor.live_risk_engine import run_assessment
         assessment_res = run_assessment(persist=True)
@@ -909,10 +1591,12 @@ def trigger_live_collection():
         }
     except Exception as exc:
         print(f"Assessment pass warning: {exc}", flush=True)
+        assessment_status = "failed"
 
-    # Get latest counts
-    total_events = 0
-    total_alerts = 0
+    total_events = None
+    total_alerts = None
+    file_event_count = None
+    database_status = "completed"
     try:
         with psycopg.connect(**DB_CONFIG) as conn:
             cur = conn.cursor()
@@ -920,15 +1604,222 @@ def trigger_live_collection():
             total_events = cur.fetchone()[0]
             cur.execute("SELECT count(*) FROM security_alerts")
             total_alerts = cur.fetchone()[0]
-    except Exception:
-        pass
+            cur.execute(
+                """
+                SELECT count(*)
+                FROM security_events AS e
+                LEFT JOIN live_event_processing AS p
+                    ON p.event_id = e.event_id
+                WHERE p.event_category = 'FILE_ACTIVITY'
+                   OR (
+                       e.event_code IN ('4663', '4656')
+                       AND e.event_source = 'Microsoft-Windows-Security-Auditing'
+                   )
+                """
+            )
+            file_event_count = cur.fetchone()[0]
+    except Exception as exc:
+        print(f"Collection count query warning: {exc}", flush=True)
+        database_status = "failed"
 
     return {
-        "message": "Live collection, processing, and risk assessment completed.",
+        "message": "On-demand collection and assessment attempt finished; check each stage status.",
+        "collector_script": "collect_events.ps1",
+        "collector": collector,
+        "processor_status": processor_status,
+        "pending_event_count": pending_event_count,
+        "assessment_status": assessment_status,
+        "database_status": database_status,
         "new_events_processed": processed_count,
         "assessment_summary": summary,
         "total_security_events": total_events,
         "total_security_alerts": total_alerts,
+        "file_event_count": file_event_count,
+    }
+
+
+def _drain_processor_batches(conn, process_batch, batch_size, max_batches=10):
+    """Process pending events in bounded batches so recent events are not left queued."""
+
+    processed_count = 0
+    for _ in range(max_batches):
+        batch_count = process_batch(conn)
+        processed_count += batch_count
+        if batch_count < batch_size:
+            return processed_count, False
+    return processed_count, True
+
+
+def _collector_run_summary(return_code, stdout, stderr):
+    """Report whether a collector pass ran and whether Security was accessible."""
+
+    output = f"{stdout}\n{stderr}"
+    security_skipped = re.search(
+        r"\[Security\]\s+SKIPPED\s+-\s+requires elevation",
+        output,
+        re.IGNORECASE,
+    )
+    security_unavailable = re.search(
+        r"\[Security\]\s+UNAVAILABLE",
+        output,
+        re.IGNORECASE,
+    )
+    security_active = re.search(r"\[Security\]\s+ACTIVE", output, re.IGNORECASE)
+    collected_counts = re.findall(
+        r"Collected\s+(\d+)\s+new event\(s\)",
+        output,
+        re.IGNORECASE,
+    )
+    summary = {
+        "status": "completed",
+        "exit_code": return_code,
+        "security_channel": "unknown",
+        "new_events_collected": int(collected_counts[-1]) if collected_counts else 0,
+        "message": "Collector pass completed.",
+    }
+
+    if return_code != 0:
+        summary["status"] = "failed"
+        summary["message"] = (
+            (stderr.strip() or stdout.strip() or "Collector exited with an error.")[-500:]
+        )
+    elif security_skipped:
+        summary["status"] = "partial"
+        summary["message"] = (
+            "Security log was skipped because this backend process is not elevated."
+        )
+    elif security_unavailable:
+        summary["status"] = "partial"
+        summary["message"] = "Windows Security log is not accessible to this collector."
+    elif not security_active:
+        summary["status"] = "partial"
+        summary["message"] = "Collector did not confirm that the Security channel is active."
+
+    if security_active:
+        summary["security_channel"] = "active"
+    elif security_skipped:
+        summary["security_channel"] = "requires_admin"
+    elif security_unavailable:
+        summary["security_channel"] = "unavailable"
+
+    return summary
+
+
+@app.get("/api/system/channels", tags=["System"])
+def system_channels():
+    """
+    Per-channel polling heartbeat and event checkpoint status for the collector.
+    This is a read-only diagnostic endpoint.
+    """
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    outputs_dir = PROJECT_ROOT / "data" / "outputs"
+
+    channel_defs = [
+        {
+            "name": "System",
+            "prefix": "System",
+            "log_name": "System",
+            "event_ids": [7045, 7040],
+            "needs_admin": False,
+            "description": "Service lifecycle events",
+        },
+        {
+            "name": "Security",
+            "prefix": "Security",
+            "log_name": "Security",
+            "event_ids": [4624, 4625, 4648, 4663, 4672, 4688, 6416],
+            "needs_admin": True,
+            "description": "Logon, process, device recognition, audited file access events",
+        },
+        {
+            "name": "KernelPnP",
+            "prefix": "KernelPnP",
+            "log_name": "Microsoft-Windows-Kernel-PnP/Device Management",
+            "event_ids": [],
+            "needs_admin": False,
+            "description": "USB device connect/disconnect",
+        },
+        {
+            "name": "DeviceSetup",
+            "prefix": "DeviceSetup",
+            "log_name": "Microsoft-Windows-DeviceSetupManager/Admin",
+            "event_ids": [],
+            "needs_admin": False,
+            "description": "Device container servicing",
+        },
+        {
+            "name": "DriverFrameworks",
+            "prefix": "DriverFrameworks",
+            "log_name": "Microsoft-Windows-DriverFrameworks-UserMode/Operational",
+            "event_ids": [2003, 2010, 2100, 2101, 2105, 2106],
+            "needs_admin": False,
+            "description": "User-mode driver device arrival/completion",
+        },
+    ]
+
+    channels = []
+    for ch in channel_defs:
+        cp_file = outputs_dir / f"{ch['prefix']}_checkpoint.txt"
+        checkpoint_exists = cp_file.exists()
+        heartbeat = _read_collector_heartbeat(outputs_dir, ch["prefix"], now)
+        checkpoint_value = None
+        last_modified = None
+        age_minutes = None
+        checkpoint_status = "no_checkpoint"
+
+        if checkpoint_exists:
+            try:
+                checkpoint_value = int(cp_file.read_text().strip())
+            except (ValueError, OSError):
+                checkpoint_value = None
+            try:
+                mtime = datetime.fromtimestamp(cp_file.stat().st_mtime, tz=timezone.utc)
+                last_modified = mtime.isoformat()
+                age_minutes = round((now - mtime).total_seconds() / 60, 1)
+                if age_minutes < 2:
+                    checkpoint_status = "active"
+                elif age_minutes < 60:
+                    checkpoint_status = "idle"
+                else:
+                    checkpoint_status = "stale"
+            except OSError:
+                checkpoint_status = "error"
+
+        collector_status = _collector_channel_status(
+            heartbeat["status"],
+            checkpoint_exists,
+            age_minutes,
+            ch["needs_admin"],
+        )
+        channels.append({
+            "name": ch["name"],
+            "prefix": ch["prefix"],
+            "log_name": ch["log_name"],
+            "event_ids": ch["event_ids"],
+            "needs_admin": ch["needs_admin"],
+            "description": ch["description"],
+            "checkpoint_exists": checkpoint_exists,
+            "checkpoint_value": checkpoint_value,
+            "last_modified": last_modified,
+            "age_minutes": age_minutes,
+            "status": collector_status,
+            "checkpoint_status": checkpoint_status,
+            "heartbeat_at": heartbeat["last_seen"].isoformat() if heartbeat["last_seen"] else None,
+            "heartbeat_age_seconds": heartbeat["age_seconds"],
+        })
+
+    active = [c for c in channels if c["checkpoint_exists"]]
+    monitoring = [c for c in channels if c["status"] == "monitoring"]
+    delayed = [c for c in channels if c["status"] == "delayed"]
+    return {
+        "checked_at": now.isoformat(),
+        "total_channels": len(channel_defs),
+        "active_channels": len(active),
+        "monitoring_channels": len(monitoring),
+        "delayed_channels": len(delayed),
+        "channels": channels,
     }
 
 
@@ -974,7 +1865,7 @@ def get_agent_analytics():
             continue
 
         try:
-            df = pd.read_parquet(path)
+            df = _read_parquet_with_fallback(path)
 
             results[agent_name] = {
                 "available": True,
@@ -1079,6 +1970,7 @@ _USER_INTEL_CACHE = None
 def get_user_intelligence(
     limit: int = Query(default=50, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_user),
 ):
     """Return aggregated user intelligence ranked by risk."""
     global _USER_INTEL_CACHE
@@ -1087,7 +1979,7 @@ def get_user_intelligence(
         if not SUPERVISOR_FILE.exists():
             raise HTTPException(status_code=503, detail="Supervisor data unavailable.")
 
-        df = pd.read_parquet(SUPERVISOR_FILE)
+        df = _read_parquet_with_fallback(SUPERVISOR_FILE)
         grouped = df.groupby("user").agg(
             total_days=("day", "count"),
             max_risk=("supervisor_risk_score", "max"),
@@ -1105,8 +1997,20 @@ def get_user_intelligence(
         grouped = grouped.sort_values("max_risk", ascending=False).reset_index(drop=True)
         _USER_INTEL_CACHE = grouped
 
-    total_users = len(_USER_INTEL_CACHE)
-    page_df = _USER_INTEL_CACHE.iloc[offset:offset + limit]
+    if current_user["role"] == "employee":
+        mapped_user = current_user.get("cert_user_id")
+        if not mapped_user:
+            page_source = _USER_INTEL_CACHE.iloc[0:0]
+        else:
+            page_source = _USER_INTEL_CACHE[
+                _USER_INTEL_CACHE["user"].astype(str).str.upper()
+                == str(mapped_user).strip().upper()
+            ]
+    else:
+        page_source = _USER_INTEL_CACHE
+
+    total_users = len(page_source)
+    page_df = page_source.iloc[offset:offset + limit]
 
     return {
         "total_users": total_users,
@@ -1129,9 +2033,24 @@ def get_user_intelligence(
 
 
 @app.get("/api/users/intelligence/{user_id}", tags=["User Intelligence"])
-def get_user_detail(user_id: str):
+def get_user_detail(
+    user_id: str,
+    current_user: dict = Depends(get_current_user),
+):
     """Return individual user risk profile and incident timeline."""
     df = load_alerts()
+    if current_user["role"] == "employee":
+        mapped_user = current_user.get("cert_user_id")
+        if not mapped_user:
+            raise HTTPException(
+                status_code=403,
+                detail="No verified historical CERT identity is mapped to this account.",
+            )
+        if str(mapped_user).strip().upper() != user_id.strip().upper():
+            raise HTTPException(
+                status_code=403,
+                detail="You can only access your own user intelligence.",
+            )
     user_records = df[df["user"].astype(str).str.upper() == user_id.upper()]
 
     if user_records.empty:
